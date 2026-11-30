@@ -27,6 +27,7 @@ node_modules/
 frontend/dist/
 frontend/coverage/
 .vite/
+.wrangler/
 *.tsbuildinfo
 
 # Logs & OS

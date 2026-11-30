@@ -1,0 +1,13 @@
+# Cloudflare Workers Static Assets configuration — Frontend Only
+# Deploys only the compiled React/Vite bundle from ./frontend/dist.
+# Backend (FastAPI/Python), database, and Docker services are excluded.
+
+name = "business-world-engine"
+compatibility_date = "2026-11-30"
+
+[build]
+command = "npm --prefix frontend ci && npm --prefix frontend run build"
+
+[assets]
+directory = "./frontend/dist"
+not_found_handling = "single-page-application"
