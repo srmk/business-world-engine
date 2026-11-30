@@ -1659,14 +1659,36 @@ class LenskartMockEngine {
   private streamListeners: Map<string, Set<(frame: Record<string, unknown>) => void>> = new Map();
 
   getAllRuns(): SimulationRunSummary[] {
-    return this.runs.map(({ configuration, actors, events, ...summary }) => summary);
+    return this.runs.map((run) => {
+      const summary = { ...run } as Partial<SimulationRunDetail>;
+      delete summary.configuration;
+      delete summary.actors;
+      delete summary.events;
+      return summary as SimulationRunSummary;
+    });
   }
 
   getRunDetail(id: string): SimulationRunDetail | null {
     return this.runs.find((r) => r.id === id) ?? null;
   }
 
-  createRun(payload: any): SimulationRunDetail {
+  createRun(payload: {
+    name?: string;
+    campaign_version_id?: string;
+    snapshot_id?: string;
+    business_configuration_version_id?: string;
+    channel_codes?: string[];
+    location_codes?: string[];
+    persona_ids?: string[];
+    scenario_ids?: string[];
+    journey_count?: number;
+    concurrency_level?: number;
+    max_total_steps?: number;
+    max_duration_seconds?: number;
+    seed?: number;
+    auto_start?: boolean;
+    idempotency_key?: string;
+  }): SimulationRunDetail {
     const id = `sim-run-${Date.now().toString(36)}`;
     const newDetail: SimulationRunDetail = {
       id,
@@ -1972,14 +1994,19 @@ class LenskartMockEngine {
   }
 
   getReports(): ReportSummary[] {
-    return this.reports.map(({ report_payload, artifacts, ...summary }) => summary);
+    return this.reports.map((report) => {
+      const summary = { ...report } as Partial<ReportDetail>;
+      delete summary.report_payload;
+      delete summary.artifacts;
+      return summary as ReportSummary;
+    });
   }
 
   getReportDetail(id: string): ReportDetail {
     return this.reports.find((r) => r.id === id) || this.reports[0];
   }
 
-  generateReport(payload: any): ReportDetail {
+  generateReport(payload: { simulation_run_id?: string; title?: string }): ReportDetail {
     const id = `rep-lenskart-${Date.now().toString(36)}`;
     const newReport: ReportDetail = {
       ...MOCK_REPORT_DETAIL,

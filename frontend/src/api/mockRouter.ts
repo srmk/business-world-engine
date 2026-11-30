@@ -29,12 +29,22 @@ import {
   lenskartEngine,
 } from "@/api/mockLenskartData";
 
-function parseJsonBody(body: BodyInit | null | undefined): Record<string, any> {
+import type {
+  PersonaPayload,
+  PersonaRecord,
+  ScenarioPayload,
+  ScenarioRecord,
+} from "@/types/api";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type MockBody = Record<string, any>;
+
+function parseJsonBody(body: BodyInit | null | undefined): MockBody {
   if (typeof body !== "string" || !body.trim()) {
     return {};
   }
   try {
-    return JSON.parse(body) as Record<string, any>;
+    return JSON.parse(body) as MockBody;
   } catch {
     return {};
   }
@@ -305,14 +315,14 @@ export async function routeMockRequest<T>(path: string, init?: RequestInit): Pro
   }
   if (cleanPath === "/personas") {
     if (method === "POST") {
-      const payload = body.persona || body;
-      const newRec: any = {
+      const payload = (body.persona || body) as PersonaPayload;
+      const newRec: PersonaRecord = {
         id: `per-${Date.now()}`,
         tenant_id: MOCK_TENANT_ID,
         name: payload.name || "Custom Eyewear Shopper",
         category: payload.category || "promotion_sensitive",
         source_type: "user_created",
-        is_selected: body.is_selected ?? true,
+        is_selected: Boolean(body.is_selected ?? true),
         active_version_id: `pver-${Date.now()}`,
         active_version: {
           id: `pver-${Date.now()}`,
@@ -377,14 +387,14 @@ export async function routeMockRequest<T>(path: string, init?: RequestInit): Pro
   }
   if (cleanPath === "/scenarios") {
     if (method === "POST") {
-      const payload = body.scenario || body;
-      const newScn: any = {
+      const payload = (body.scenario || body) as ScenarioPayload;
+      const newScn: ScenarioRecord = {
         id: `scn-${Date.now()}`,
         tenant_id: MOCK_TENANT_ID,
         name: payload.name || "Custom Omnichannel Scenario",
         category: payload.category || "promotion_discount_stacking",
-        source_type: body.source_type || "user_created",
-        is_enabled: body.is_enabled ?? true,
+        source_type: String(body.source_type || "user_created"),
+        is_enabled: Boolean(body.is_enabled ?? true),
         active_version_id: `sver-${Date.now()}`,
         active_version: {
           id: `sver-${Date.now()}`,

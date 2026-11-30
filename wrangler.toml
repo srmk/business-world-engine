@@ -3,7 +3,7 @@
 # Backend (FastAPI/Python), database, and Docker services are excluded.
 
 name = "business-world-engine"
-compatibility_date = "2026-11-30"
+compatibility_date = "2025-01-01"
 
 [build]
 command = "npm --prefix frontend ci && npm --prefix frontend run build"
