@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "business-world-engine"
+version = "0.1.0"
+description = "AI-powered omnichannel retail business simulation and pre-launch verification platform"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0,<1.0.0",
+    "pydantic>=2.10.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "sqlalchemy>=2.0.36,<3.0.0",
+    "alembic>=1.14.0,<2.0.0",
+    "psycopg[binary]>=3.2.0,<4.0.0",
+    "redis>=5.2.0,<6.0.0",
+    "structlog>=24.4.0,<26.0.0",
+    "argon2-cffi>=23.1.0,<26.0.0",
+    "PyJWT>=2.9.0,<3.0.0",
+    "email-validator>=2.2.0,<3.0.0",
+    "openpyxl>=3.1.5,<4.0.0",
+    "python-multipart>=0.0.12,<1.0.0",
+    "httpx>=0.27.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "pytest-asyncio>=0.24.0,<1.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "ruff>=0.8.0,<1.0.0",
+    "mypy>=1.13.0,<2.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["backend*", "integrations*", "ai*", "simulation*"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests", "integrations/tests", "ai/tests", "simulation/tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "B", "UP", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["backend", "database", "simulation", "ai", "integrations"]
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/**/*.py" = ["S105", "S106", "S107"]
+"integrations/tests/**/*.py" = ["S105", "S106", "S107"]
+"ai/tests/**/*.py" = ["S105", "S106", "S107"]
+"simulation/tests/**/*.py" = ["S105", "S106", "S107"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "."
+plugins = ["pydantic.mypy"]
+exclude = ["database/migrations/versions/"]
+
+[[tool.mypy.overrides]]
+module = ["alembic.*", "openpyxl.*"]
+ignore_missing_imports = true

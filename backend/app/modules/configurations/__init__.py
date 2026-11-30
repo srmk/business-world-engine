@@ -1,0 +1,1 @@
+"""Business configurations module."""
