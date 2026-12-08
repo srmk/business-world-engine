@@ -1,52 +1,50 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, apiRequest, parseErrorResponse } from "@/api/client";
+import { ApiError, apiRequest, apiRequestWithMeta } from "@/services/apiClient";
 
-describe("API client error handling", () => {
-  it("parses standardized backend error envelope and correlation ID", async () => {
-    const response = new Response(
-      JSON.stringify({
-        error: {
-          code: "NOT_FOUND",
-          message: "Missing resource",
-          details: [{ loc: ["path", "id"], message: "Invalid", type: "value_error" }],
-          correlation_id: "corr-123",
-        },
-      }),
-      {
-        status: 404,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Correlation-ID": "corr-123",
-        },
-      }
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("apiClient", () => {
+  it("unwraps standardized ApiResponse envelopes cleanly", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          success: true,
+          data: { status: "ok" },
+          meta: { correlation_id: "corr-123", timestamp: "2026-12-08T00:00:00Z" },
+        }),
+        { status: 200, headers: { "X-Correlation-ID": "corr-123" } }
+      )
     );
 
-    const parsed = await parseErrorResponse(response);
-
-    expect(parsed).toBeInstanceOf(ApiError);
-    expect(parsed.status).toBe(404);
-    expect(parsed.code).toBe("NOT_FOUND");
-    expect(parsed.message).toBe("Missing resource");
-    expect(parsed.correlationId).toBe("corr-123");
-    expect(parsed.details).toHaveLength(1);
+    const res = await apiRequestWithMeta<{ status: string }>("/health");
+    expect(res.data.status).toBe("ok");
+    expect(res.correlationId).toBe("corr-123");
   });
 
-  it("throws ApiError on failed apiRequest", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response("Internal Error", {
-        status: 500,
-        statusText: "Internal Server Error",
-        headers: { "X-Correlation-ID": "corr-500" },
-      })
+  it("throws ApiError on HTTP errors instead of falling back to mocks", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          success: false,
+          error: {
+            code: "GEMINI_NOT_CONFIGURED",
+            message: "Gemini key is missing.",
+            details: [],
+            correlation_id: "corr-err-1",
+          },
+        }),
+        { status: 503, headers: { "X-Correlation-ID": "corr-err-1" } }
+      )
     );
 
-    await expect(apiRequest("/health")).rejects.toMatchObject({
-      status: 500,
-      code: "HTTP_500",
-      correlationId: "corr-500",
-    });
-
-    fetchMock.mockRestore();
+    await expect(apiRequest("/health/ready")).rejects.toMatchObject({
+      name: "ApiError",
+      status: 503,
+      code: "GEMINI_NOT_CONFIGURED",
+      correlationId: "corr-err-1",
+    } satisfies Partial<ApiError>);
   });
 });

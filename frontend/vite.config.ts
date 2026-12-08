@@ -17,6 +17,7 @@ export default defineConfig({
       "/api": {
         target: proxyTarget,
         changeOrigin: true,
+        ws: true,
       },
     },
   },
