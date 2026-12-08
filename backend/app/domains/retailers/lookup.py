@@ -37,6 +37,17 @@ async def resolve_retailer(
     return retailer
 
 
+async def resolve_retailer_by_id(
+    session: AsyncSession,
+    retailer_id: uuid.UUID,
+) -> Retailer:
+    """Fetch a retailer by its authenticated account's persisted ID."""
+    retailer = await session.get(Retailer, retailer_id)
+    if retailer is None:
+        raise NotFoundError(message="Retailer not found.", code="RETAILER_NOT_FOUND")
+    return retailer
+
+
 async def resolve_store(
     session: AsyncSession,
     retailer_id: uuid.UUID,

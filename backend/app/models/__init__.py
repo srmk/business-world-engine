@@ -1,11 +1,17 @@
 """Central SQLAlchemy model registry imported by Alembic migrations and seeders."""
 
 from backend.app.database.base import Base
-from backend.app.domains.agents.models import Shopper, ShopperPersona
+from backend.app.domains.agents.models import (
+    Shopper,
+    ShopperCohortConfiguration,
+    ShopperPersona,
+)
 from backend.app.domains.auth.models import PasswordResetRequest, UserAccount, UserSession
 from backend.app.domains.carts.models import Cart, CartItem
 from backend.app.domains.inventory.models import Inventory
+from backend.app.domains.inventory.movement_models import InventoryMovement
 from backend.app.domains.loyalty.models import LoyaltyAccount, LoyaltyTransaction
+from backend.app.domains.onboarding.models import RetailerOnboarding
 from backend.app.domains.orders.models import Order, OrderItem
 from backend.app.domains.products.models import Product
 from backend.app.domains.promotions.models import Campaign, CampaignRule, Coupon, Promotion
@@ -34,6 +40,7 @@ __all__ = [
     "Finding",
     "InvariantCheckResult",
     "Inventory",
+    "InventoryMovement",
     "LoyaltyAccount",
     "LoyaltyTransaction",
     "Order",
@@ -42,10 +49,12 @@ __all__ = [
     "Product",
     "Promotion",
     "Refund",
+    "RetailerOnboarding",
     "Retailer",
     "ReturnRecord",
     "RiskAssessment",
     "Shopper",
+    "ShopperCohortConfiguration",
     "ShopperPersona",
     "ShopperSessionRecord",
     "Simulation",

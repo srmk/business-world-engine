@@ -31,6 +31,7 @@ from backend.app.domains.retailers.lookup import (
     resolve_shopper,
     resolve_store,
 )
+from backend.app.domains.simulation.models import Simulation
 from backend.app.domains.simulation.modes import SimulationMode, quantize_money
 from backend.app.schemas.retail import (
     CreateOrderRequest,
@@ -76,6 +77,16 @@ class OrderService:
         retailer = await resolve_retailer(self.session, retailer_code)
         retailer_id = retailer.id
         currency = retailer.currency
+        simulation_campaign_id: uuid.UUID | None = None
+        if payload.simulation_id is not None:
+            simulation = await self.session.scalar(
+                select(Simulation).where(
+                    Simulation.id == payload.simulation_id,
+                    Simulation.retailer_id == retailer_id,
+                )
+            )
+            if simulation is not None:
+                simulation_campaign_id = simulation.campaign_id
 
         if payload.idempotency_key:
             existing_order = await self.session.scalar(
@@ -187,13 +198,13 @@ class OrderService:
             coupon_codes=effective_coupon_codes,
             promotion_codes=effective_promo_codes,
             mode=payload.mode,
+            campaign_id=simulation_campaign_id,
             extra_fixed_discount=requested_loyalty_discount,
         )
 
         # Snapshot primitives before VULNERABLE TOCTOU deduction releases the read lock
         coupon_specs = [
-            CouponConsumeSpec(id=c.id, code=c.code, max_uses=c.max_uses)
-            for c in used_coupons
+            CouponConsumeSpec(id=c.id, code=c.code, max_uses=c.max_uses) for c in used_coupons
         ]
         applied_promo_codes = [p.promotion_code for p in promo_eval.applied_promotions]
         applied_coupon_codes = list(promo_eval.applied_coupon_codes)

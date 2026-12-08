@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any, Literal
 
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,9 +23,13 @@ from backend.app.ai.service import GeminiIntelligenceService
 from backend.app.core.config import Settings
 from backend.app.core.exceptions import ConflictError, NotFoundError
 from backend.app.database.base import utc_now
-from backend.app.database.seed import URBANSTYLE_PRODUCTS
 from backend.app.database.session import DatabaseManager
-from backend.app.domains.agents.models import Shopper, ShopperPersona
+from backend.app.domains.agents.models import (
+    Shopper,
+    ShopperCohortConfiguration,
+    ShopperPersona,
+)
+from backend.app.domains.agents.schemas import ShopperPopulationConfiguration
 from backend.app.domains.agents.service import GeneratePersonaCohortRequest, ShopperCohortService
 from backend.app.domains.carts.models import Cart
 from backend.app.domains.inventory.models import Inventory
@@ -33,6 +37,7 @@ from backend.app.domains.orders.models import Order
 from backend.app.domains.products.models import Product
 from backend.app.domains.products.service import ProductService
 from backend.app.domains.promotions.models import Campaign, CampaignRule, Coupon, Promotion
+from backend.app.domains.reporting.models import SimulationReport
 from backend.app.domains.reporting.service import SimulationReportingService
 from backend.app.domains.retailers.lookup import (
     DEFAULT_RETAILER_CODE,
@@ -40,11 +45,12 @@ from backend.app.domains.retailers.lookup import (
     resolve_store,
 )
 from backend.app.domains.returns.models import ReturnRecord
+from backend.app.domains.risk.models import AppliedFix
 from backend.app.domains.risk.service import (
     ExposureAssumptionsConfig,
     RiskAssessmentService,
 )
-from backend.app.domains.safety.models import BusinessInvariant
+from backend.app.domains.safety.models import BusinessInvariant, Finding
 from backend.app.domains.safety.service import SafetyEvaluationService
 from backend.app.domains.simulation.models import (
     AgentReasoningLog,
@@ -153,6 +159,28 @@ class SimulationOrchestrator:
     ) -> SimulationSummaryResponse:
         """Step 1: Persist Simulation record (CREATED) and 20 ShopperSessionRecord rows."""
         retailer = await resolve_retailer(session, retailer_code)
+        stored_population = await session.scalar(
+            select(ShopperCohortConfiguration).where(
+                ShopperCohortConfiguration.retailer_id == retailer.id
+            )
+        )
+        if stored_population is not None:
+            population = ShopperPopulationConfiguration.model_validate(
+                stored_population.configuration
+            )
+            payload = payload.model_copy(
+                update={
+                    "shopper_count": population.total_shoppers,
+                    "max_tool_calls_per_shopper": (
+                        population.simulation_settings.max_tool_calls_per_shopper
+                    ),
+                    "concurrency_level": population.simulation_settings.concurrency_level,
+                    "seed": population.simulation_settings.seed,
+                    "reset_sandbox_state": (
+                        population.simulation_settings.reset_sandbox_state
+                    ),
+                }
+            )
         campaign = await self._resolve_campaign(session, retailer.id, payload.campaign_id)
         shoppers = await self._ensure_cohort_shoppers(
             session, retailer_id=retailer.id, target_count=payload.shopper_count
@@ -194,9 +222,14 @@ class SimulationOrchestrator:
         await session.flush()
 
         for shopper, persona in ordered_shoppers:
-            channel: Literal["ecommerce", "physical_store"] = (
-                "physical_store" if persona.preferred_channel == "physical_store" else "ecommerce"
-            )
+            configured_channel = shopper.profile.get("assigned_channel")
+            if configured_channel not in {"ecommerce", "physical_store"}:
+                configured_channel = (
+                    "physical_store"
+                    if persona.preferred_channel == "physical_store"
+                    else "ecommerce"
+                )
+            channel: Literal["ecommerce", "physical_store"] = configured_channel
             session.add(
                 ShopperSessionRecord(
                     simulation_id=sim.id,
@@ -241,6 +274,54 @@ class SimulationOrchestrator:
             seed=sim.seed,
         )
         return await self.get_simulation(session, sim.id)
+
+    async def preserve_retest_inputs(
+        self,
+        session: AsyncSession,
+        *,
+        source_simulation_id: uuid.UUID,
+        retest_simulation_id: uuid.UUID,
+        source_sessions: list[ShopperSessionRecord],
+    ) -> None:
+        """Reuse the original snapshot and shopper assignments for a deterministic retest."""
+        source = await session.get(Simulation, source_simulation_id)
+        retest = await session.get(Simulation, retest_simulation_id)
+        if source is None or retest is None:
+            raise NotFoundError(message="The source or retest simulation was not found.")
+        if source.retailer_id != retest.retailer_id:
+            raise ConflictError(
+                message="A retest must use the source simulation's retailer.",
+                code="RETEST_RETAILER_MISMATCH",
+            )
+
+        await session.execute(
+            delete(ShopperSessionRecord).where(
+                ShopperSessionRecord.simulation_id == retest_simulation_id
+            )
+        )
+        session.add_all(
+            [
+                ShopperSessionRecord(
+                    simulation_id=retest.id,
+                    retailer_id=source.retailer_id,
+                    shopper_id=source_session.shopper_id,
+                    customer_id=source_session.customer_id,
+                    persona_type=source_session.persona_type,
+                    active_channel=source_session.active_channel,
+                    status="pending",
+                    tool_calls_count=0,
+                    goal_completed=False,
+                    completion_summary="",
+                    error_count=0,
+                    last_error=None,
+                    session_state={},
+                )
+                for source_session in source_sessions
+            ]
+        )
+        retest.baseline_snapshot = dict(source.baseline_snapshot or {})
+        retest.reset_sandbox_state = True
+        await session.commit()
 
     async def start_simulation(
         self,
@@ -381,8 +462,12 @@ class SimulationOrchestrator:
     ) -> SimulationStatusResponse:
         summary = await self.get_simulation(session, simulation_id)
         counts = dict(Counter(s.status for s in summary.sessions))
+        campaign = await session.get(Campaign, summary.campaign_id)
         return SimulationStatusResponse(
             id=summary.id,
+            name=summary.name,
+            campaign_id=summary.campaign_id,
+            campaign_name=campaign.name if campaign is not None else None,
             status=summary.status,
             current_stage=summary.current_stage,
             progress_pct=summary.progress_pct,
@@ -392,6 +477,7 @@ class SimulationOrchestrator:
             total_events=summary.total_events,
             error_message=summary.error_message,
             shopper_status_counts=counts,
+            created_at=summary.created_at,
             started_at=summary.started_at,
             analyzing_at=summary.analyzing_at,
             completed_at=summary.completed_at,
@@ -443,7 +529,31 @@ class SimulationOrchestrator:
         rows = await SimulationReportingService(session).list_check_results_for_simulation(
             simulation_id
         )
-        return [InvariantCheckResultResponse.model_validate(row) for row in rows]
+        if rows:
+            return [InvariantCheckResultResponse.model_validate(row) for row in rows]
+
+        report = await session.scalar(
+            select(SimulationReport).where(SimulationReport.simulation_id == simulation_id)
+        )
+        if report is None:
+            return []
+        return [
+            InvariantCheckResultResponse(
+                simulation_id=simulation_id,
+                invariant_id=uuid.UUID(str(item["invariant_id"])),
+                check_code=str(item["check_code"]),
+                invariant_code=str(item["invariant_code"]),
+                name=str(item["name"]),
+                status=str(item["status"]),
+                severity=str(item["severity"]),
+                affected_transaction=item.get("affected_transaction"),
+                evidence=dict(item.get("evidence") or {}),
+                expected_behavior=str(item["expected_behavior"]),
+                actual_behavior=str(item["actual_behavior"]),
+                evaluated_at=item["evaluated_at"],
+            )
+            for item in report.invariant_results
+        ]
 
     async def get_final_results(
         self, session: AsyncSession, simulation_id: uuid.UUID
@@ -999,6 +1109,33 @@ class SimulationOrchestrator:
             safety_report = await SafetyEvaluationService(analysis_session).evaluate_simulation(
                 simulation_id
             )
+            applied_fixes = list(
+                (
+                    await analysis_session.scalars(
+                        select(AppliedFix).where(
+                            AppliedFix.retest_simulation_id == simulation_id,
+                            AppliedFix.verification_status == "applied",
+                        )
+                    )
+                ).all()
+            )
+            results_by_invariant = {
+                result.invariant_id: result for result in safety_report.invariant_results
+            }
+            for fix in applied_fixes:
+                finding = await analysis_session.get(Finding, fix.finding_id)
+                result = (
+                    results_by_invariant.get(finding.invariant_id)
+                    if finding is not None
+                    else None
+                )
+                fix.verification_status = (
+                    "verified_fixed"
+                    if result is not None and result.status == "PASS"
+                    else "verification_failed"
+                    if result is not None and result.status == "FAIL"
+                    else "unverified"
+                )
 
             # Gather objective transaction & channel coverage metrics
             orders = list(
@@ -1182,29 +1319,31 @@ class SimulationOrchestrator:
                 )
             return await self.get_simulation(err_session, simulation_id)
 
+    @staticmethod
     async def _reset_sandbox_state(
-        self, session: AsyncSession, *, retailer_id: uuid.UUID
+        session: AsyncSession, *, retailer_id: uuid.UUID
     ) -> None:
-        """Restore UrbanStyle shared inventory & coupon counters cleanly for reproducible reruns."""
-        seed_qty_by_sku = {p.sku: p.available_inventory for p in URBANSTYLE_PRODUCTS}
+        """Restore inventory to its persisted catalog baseline for reproducible reruns."""
         products = list(
             (
                 await session.scalars(select(Product).where(Product.retailer_id == retailer_id))
             ).all()
         )
-        prod_sku_by_id = {p.id: p.sku for p in products}
-        for prod in products:
-            baseline = seed_qty_by_sku.get(prod.sku, prod.available_inventory)
-            prod.available_inventory = baseline
-
         inventories = list(
             (
                 await session.scalars(select(Inventory).where(Inventory.retailer_id == retailer_id))
             ).all()
         )
+        baseline_by_product = {
+            inv.product_id: inv.total_quantity
+            for inv in inventories
+            if inv.channel_scope == "shared_omnichannel"
+        }
+        for prod in products:
+            prod.available_inventory = baseline_by_product.get(prod.id, prod.available_inventory)
+
         for inv in inventories:
-            sku = prod_sku_by_id.get(inv.product_id, "")
-            baseline = seed_qty_by_sku.get(sku, max(inv.total_quantity, inv.available_quantity))
+            baseline = inv.total_quantity
             inv.total_quantity = baseline
             inv.available_quantity = baseline
             inv.allocated_quantity = 0
@@ -1269,11 +1408,12 @@ class SimulationOrchestrator:
             .where(
                 Shopper.retailer_id == retailer_id,
                 Shopper.customer_id.like("CUST-%"),
+                Shopper.status == "ready",
             )
             .order_by(Shopper.customer_id.asc())
         )
         rows = list((await session.execute(stmt)).all())
-        if len(rows) < 20:
+        if len(rows) < target_count:
             cohort_svc = ShopperCohortService(session)
             await cohort_svc.generate_and_persist_cohort(GeneratePersonaCohortRequest())
             rows = list((await session.execute(stmt)).all())

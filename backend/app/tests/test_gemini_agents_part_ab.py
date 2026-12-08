@@ -22,6 +22,8 @@ from backend.app.ai.gemini.client import GeminiClient
 from backend.app.ai.gemini.config import GeminiConfig
 from backend.app.ai.gemini.telemetry import AIUsageTracker
 from backend.app.domains.agents.models import Shopper, ShopperPersona
+from backend.app.domains.agents.schemas import ShopperPopulationConfiguration
+from backend.app.domains.agents.service import default_population_configuration
 
 
 class _FixedModelsAPI:
@@ -175,8 +177,22 @@ async def test_part_b_persona_generator_cohort_schema_and_no_scripted_journeys()
     with pytest.raises(ValidationError):
         GeneratedPersonaCohortOutput.model_validate(uneven_payload)
 
+    valid_population = default_population_configuration()
+    invalid_population = {
+        **valid_population.model_dump(),
+        "total_shoppers": valid_population.total_shoppers - 1,
+    }
+    with pytest.raises(ValidationError):
+        ShopperPopulationConfiguration.model_validate(invalid_population)
+
 
 def test_part_a_and_b_endpoints_and_sqlite_persistence(client: TestClient) -> None:
+    demo_login = client.post("/api/v1/auth/demo")
+    assert demo_login.status_code == 200
+    headers = {
+        "Authorization": f"Bearer {demo_login.json()['data']['access_token']}",
+    }
+
     # Part A endpoint: review before save + clarification
     understand_res = client.post(
         "/api/campaigns/understand",
@@ -186,6 +202,7 @@ def test_part_a_and_b_endpoints_and_sqlite_persistence(client: TestClient) -> No
                 "Customers earn loyalty points for eligible purchases."
             )
         },
+        headers=headers,
     )
     assert understand_res.status_code == 200
     u_data = understand_res.json()["data"]
@@ -199,23 +216,42 @@ def test_part_a_and_b_endpoints_and_sqlite_persistence(client: TestClient) -> No
     clarify_res = client.post(
         "/api/campaigns/understand",
         json={"prompt": "Run a big promo soon on seasonal items"},
+        headers=headers,
     )
     assert clarify_res.status_code == 200
     assert clarify_res.json()["data"]["clarification_required"] is True
     assert clarify_res.json()["data"]["parsed_rules"] is None
 
     # Part B endpoint: generate & persist 4 personas + 20 shoppers in SQLite
-    gen_res = client.post("/api/personas/generate", json={})
+    unauthenticated = client.get("/api/population-configuration")
+    assert unauthenticated.status_code == 401
+
+    default_config_res = client.get("/api/population-configuration", headers=headers)
+    assert default_config_res.status_code == 200
+    assert default_config_res.json()["data"]["total_shoppers"] == 20
+    assert default_config_res.json()["data"]["channel_distribution"] == {
+        "ecommerce": 10,
+        "physical_store": 10,
+    }
+
+    foreign_simulation_res = client.post(
+        "/api/personas/generate",
+        json={"simulation_id": "00000000-0000-0000-0000-000000000001"},
+        headers=headers,
+    )
+    assert foreign_simulation_res.status_code == 404
+
+    gen_res = client.post("/api/personas/generate", json={}, headers=headers)
     assert gen_res.status_code == 201
     gen_data = gen_res.json()["data"]
     assert gen_data["personas_count"] == 4
     assert gen_data["shoppers_count"] == 20
 
     # Verify idempotent persistence via GET /api/personas & GET /api/shoppers
-    gen_res_repeat = client.post("/api/personas/generate", json={})
+    gen_res_repeat = client.post("/api/personas/generate", json={}, headers=headers)
     assert gen_res_repeat.status_code == 201
 
-    personas_res = client.get("/api/personas")
+    personas_res = client.get("/api/personas", headers=headers)
     assert personas_res.status_code == 200
     personas = personas_res.json()["data"]
     names = {p["name"] for p in personas}
@@ -226,7 +262,7 @@ def test_part_a_and_b_endpoints_and_sqlite_persistence(client: TestClient) -> No
         "Normal Shopper",
     }.issubset(names)
 
-    shoppers_res = client.get("/api/shoppers")
+    shoppers_res = client.get("/api/shoppers", headers=headers)
     assert shoppers_res.status_code == 200
     shoppers = shoppers_res.json()["data"]
     # 3 baseline seeded shoppers + 20 generated shoppers = 23 total distinct handles
@@ -235,12 +271,93 @@ def test_part_a_and_b_endpoints_and_sqlite_persistence(client: TestClient) -> No
     assert len({s["customer_id"] for s in generated}) == 20
     assert all(s["loyalty_points_balance"] > 0 for s in generated)
 
+    configuration = default_config_res.json()["data"]
+    configuration["total_shoppers"] = 16
+    configuration["personas"] = [
+        {
+            **persona,
+            "shopper_count": 4,
+            "enabled": True,
+            "shopping_objective": f"Configured objective for {persona['persona_type']}",
+        }
+        for persona in configuration["personas"]
+    ]
+    configuration["channel_distribution"] = {"ecommerce": 9, "physical_store": 7}
+    configuration["simulation_settings"] = {
+        "max_tool_calls_per_shopper": 12,
+        "concurrency_level": 3,
+        "seed": 2026,
+        "reset_sandbox_state": True,
+    }
+    saved_config_res = client.put(
+        "/api/population-configuration",
+        json=configuration,
+        headers=headers,
+    )
+    assert saved_config_res.status_code == 200
+    assert saved_config_res.json()["data"]["total_shoppers"] == 16
+
+    regenerated_res = client.post("/api/personas/generate", json={}, headers=headers)
+    assert regenerated_res.status_code == 201
+
+    updated_shoppers = client.get("/api/shoppers", headers=headers).json()["data"]
+    active_generated = [
+        shopper
+        for shopper in updated_shoppers
+        if shopper["customer_id"].startswith("CUST-") and shopper["status"] == "ready"
+    ]
+    assert len(active_generated) == 16
+    assert sum(shopper["preferred_channel"] == "ecommerce" for shopper in active_generated) == 9
+    assert (
+        sum(shopper["preferred_channel"] == "physical_store" for shopper in active_generated)
+        == 7
+    )
+    assert all(
+        "Configured objective" in shopper["shopping_objective"]
+        for shopper in active_generated
+    )
+
+    simulation_res = client.post("/api/simulations", json={})
+    assert simulation_res.status_code == 201
+    simulation = simulation_res.json()["data"]
+    assert len(simulation["sessions"]) == 16
+    assert simulation["concurrency_level"] == 3
+    assert simulation["max_tool_calls_per_shopper"] == 12
+    assert simulation["seed"] == 2026
+    assert simulation["reset_sandbox_state"] is True
+    assert sum(
+        shopper_session["active_channel"] == "ecommerce"
+        for shopper_session in simulation["sessions"]
+    ) == 9
+    assert sum(
+        shopper_session["active_channel"] == "physical_store"
+        for shopper_session in simulation["sessions"]
+    ) == 7
+
+    invalid_configuration = dict(configuration)
+    invalid_configuration["channel_distribution"] = {
+        "ecommerce": 10,
+        "physical_store": 7,
+    }
+    assert (
+        client.put(
+            "/api/population-configuration",
+            json=invalid_configuration,
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
 
 @pytest.mark.asyncio
 async def test_generated_personas_and_shoppers_persisted_in_sqlite_counts(
     client: TestClient,
 ) -> None:
-    client.post("/api/personas/generate", json={})
+    demo_login = client.post("/api/v1/auth/demo")
+    headers = {
+        "Authorization": f"Bearer {demo_login.json()['data']['access_token']}",
+    }
+    client.post("/api/personas/generate", json={}, headers=headers)
     app = client.app  # type: ignore[attr-defined]
     db_mgr = app.state.db_manager
     async with db_mgr.session() as session:

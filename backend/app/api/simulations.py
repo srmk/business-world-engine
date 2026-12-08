@@ -10,8 +10,21 @@ from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.api.dependencies import get_authenticated_account
 from backend.app.core.config import Settings, get_settings
+from backend.app.core.exceptions import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationAppError,
+)
 from backend.app.database.session import DatabaseManager, get_db_manager, get_db_session
+from backend.app.domains.auth.models import UserAccount
+from backend.app.domains.retailers.lookup import DEFAULT_RETAILER_CODE
+from backend.app.domains.retailers.models import Retailer
+from backend.app.domains.risk.remediation_service import RemediationService
+from backend.app.domains.risk.schemas import FixDecisionRequest, FixHistoryResponse
+from backend.app.domains.simulation.review_service import SimulationReviewService
 from backend.app.domains.simulation.runtime import (
     SimulationOrchestrator,
     SimulationRuntimeManager,
@@ -22,10 +35,13 @@ from backend.app.domains.simulation.schemas import (
     InvariantCheckResultResponse,
     PrivateAgentReasoningResponse,
     PublicSimulationEventResponse,
+    ReviewedSimulationLaunchRequest,
     RiskBreakdownResponse,
     RunSimulationRequest,
     ShopperActivityResponse,
     SimulationResultsResponse,
+    SimulationReviewValidationRequest,
+    SimulationReviewValidationResponse,
     SimulationStatusResponse,
     SimulationSummaryResponse,
     StartSimulationRequest,
@@ -37,6 +53,28 @@ from backend.app.schemas.response import ApiResponse, ok_response
 simulations_router = APIRouter(prefix="/simulations", tags=["simulations"])
 
 _TERMINAL_STREAM_EVENTS = {"simulation.completed", "simulation.failed", "simulation.cancelled"}
+
+
+async def get_simulation_review_retailer(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
+) -> Retailer:
+    if not account.is_demo:
+        raise ForbiddenError(
+            message="Simulation review and launch are currently limited to the UrbanStyle demo.",
+            code="SIMULATION_DEMO_ONLY",
+        )
+    if account.retailer_id is None:
+        raise ConflictError(message="The demo account has no configured retailer.")
+    retailer = await db.get(Retailer, account.retailer_id)
+    if retailer is None:
+        raise NotFoundError(message="The demo retailer was not found.", code="RETAILER_NOT_FOUND")
+    if retailer.code != DEFAULT_RETAILER_CODE:
+        raise ForbiddenError(
+            message="Simulation review and launch are currently limited to the UrbanStyle demo.",
+            code="SIMULATION_DEMO_ONLY",
+        )
+    return retailer
 
 
 def get_simulation_orchestrator(
@@ -53,6 +91,152 @@ def get_simulation_orchestrator(
         event_bus=event_bus,
         runtime_manager=runtime_manager,
     )
+
+
+@simulations_router.post(
+    "/review/validate",
+    response_model=ApiResponse[SimulationReviewValidationResponse],
+    summary="Validate saved simulation review inputs without evaluating safety checks",
+)
+async def validate_simulation_review(
+    payload: SimulationReviewValidationRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
+) -> ApiResponse[SimulationReviewValidationResponse]:
+    data = await SimulationReviewService(db).validate(
+        retailer_id=retailer.id,
+        campaign_id=payload.campaign_id,
+    )
+    return ok_response(request, data)
+
+
+@simulations_router.post(
+    "/review/launch",
+    response_model=ApiResponse[SimulationSummaryResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Validate saved review inputs and immediately launch the simulation",
+)
+async def launch_reviewed_simulation(
+    payload: ReviewedSimulationLaunchRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
+    orchestrator: Annotated[SimulationOrchestrator, Depends(get_simulation_orchestrator)],
+) -> ApiResponse[SimulationSummaryResponse]:
+    validation = await SimulationReviewService(db).validate(
+        retailer_id=retailer.id,
+        campaign_id=payload.campaign_id,
+    )
+    if not validation.configuration_valid:
+        raise ValidationAppError(
+            message="Saved simulation configuration is invalid: "
+            + " ".join(validation.errors),
+            details=[{"message": error} for error in validation.errors],
+            code="SIMULATION_REVIEW_INVALID",
+        )
+
+    create_req = CreateSimulationRequest.model_validate(
+        payload.model_dump(exclude={"execute_in_background"})
+    )
+    created = await orchestrator.create_simulation(
+        db,
+        create_req,
+        retailer_code=retailer.code,
+    )
+    correlation_id = getattr(request.state, "correlation_id", None)
+    started = await orchestrator.start_simulation(
+        created.id,
+        execute_in_background=payload.execute_in_background,
+        correlation_id=correlation_id,
+    )
+    return ok_response(request, started)
+
+
+@simulations_router.get(
+    "/{simulation_id}/fixes",
+    response_model=ApiResponse[list[FixHistoryResponse]],
+    summary="Retrieve reviewed remediation decisions and retest outcomes",
+)
+async def list_simulation_fix_history(
+    simulation_id: uuid.UUID,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
+) -> ApiResponse[list[FixHistoryResponse]]:
+    data = await RemediationService(db).list_history(
+        retailer_id=retailer.id,
+        simulation_id=simulation_id,
+    )
+    return ok_response(request, data)
+
+
+@simulations_router.post(
+    "/{simulation_id}/findings/{finding_id}/decision",
+    response_model=ApiResponse[FixHistoryResponse],
+    summary="Approve or reject an allowlisted deterministic finding remediation",
+)
+async def decide_simulation_finding_fix(
+    simulation_id: uuid.UUID,
+    finding_id: uuid.UUID,
+    payload: FixDecisionRequest,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
+) -> ApiResponse[FixHistoryResponse]:
+    data = await RemediationService(db).decide(
+        retailer_id=retailer.id,
+        simulation_id=simulation_id,
+        finding_id=finding_id,
+        decision=payload.decision,
+        actor=account.email,
+    )
+    return ok_response(request, data)
+
+
+@simulations_router.post(
+    "/{simulation_id}/retest",
+    response_model=ApiResponse[SimulationSummaryResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Start a new fixed-mode run after all failed checks have approved remediations",
+)
+async def retest_simulation_with_fixes(
+    simulation_id: uuid.UUID,
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
+    orchestrator: Annotated[SimulationOrchestrator, Depends(get_simulation_orchestrator)],
+) -> ApiResponse[SimulationSummaryResponse]:
+    remediation = RemediationService(db)
+    plan = await remediation.create_retest_plan(
+        retailer_id=retailer.id,
+        simulation_id=simulation_id,
+    )
+    created = await orchestrator.create_simulation(
+        db,
+        plan.request,
+        retailer_code=retailer.code,
+    )
+    await orchestrator.preserve_retest_inputs(
+        db,
+        source_simulation_id=plan.source.id,
+        retest_simulation_id=created.id,
+        source_sessions=plan.source_sessions,
+    )
+    await remediation.persist_retest_fixes(
+        retailer_id=retailer.id,
+        retest_simulation_id=created.id,
+        approved_fixes=plan.approved_fixes,
+    )
+    await db.commit()
+    correlation_id = getattr(request.state, "correlation_id", None)
+    started = await orchestrator.start_simulation(
+        created.id,
+        execute_in_background=True,
+        correlation_id=correlation_id,
+    )
+    return ok_response(request, started)
 
 
 @simulations_router.post(

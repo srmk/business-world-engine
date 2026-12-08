@@ -11,6 +11,7 @@ from backend.app.domains.retailers.lookup import (
     DEFAULT_RETAILER_CODE,
     resolve_product,
     resolve_retailer,
+    resolve_retailer_by_id,
 )
 from backend.app.schemas.catalog import ProductSummary
 
@@ -29,9 +30,14 @@ class ProductService:
         retailer_code: str = DEFAULT_RETAILER_CODE,
         category: str | None = None,
         active_only: bool = True,
+        retailer_id: uuid.UUID | None = None,
     ) -> list[ProductSummary]:
         """List products for a retailer ordered deterministically by SKU."""
-        retailer = await resolve_retailer(self.session, retailer_code)
+        retailer = (
+            await resolve_retailer_by_id(self.session, retailer_id)
+            if retailer_id is not None
+            else await resolve_retailer(self.session, retailer_code)
+        )
         stmt = select(Product).where(Product.retailer_id == retailer.id)
         if active_only:
             stmt = stmt.where(Product.is_active.is_(True))
@@ -53,8 +59,13 @@ class ProductService:
         product_ref: str | uuid.UUID,
         *,
         retailer_code: str = DEFAULT_RETAILER_CODE,
+        retailer_id: uuid.UUID | None = None,
     ) -> ProductSummary:
         """Fetch a single product by UUID or SKU within retailer scope."""
-        retailer = await resolve_retailer(self.session, retailer_code)
+        retailer = (
+            await resolve_retailer_by_id(self.session, retailer_id)
+            if retailer_id is not None
+            else await resolve_retailer(self.session, retailer_code)
+        )
         product = await resolve_product(self.session, retailer.id, product_ref)
         return ProductSummary.model_validate(product)

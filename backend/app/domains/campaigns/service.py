@@ -2,7 +2,7 @@
 
 import re
 import uuid
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 import structlog
@@ -21,13 +21,18 @@ from backend.app.domains.campaigns.schemas import (
     CampaignDetailResponse,
     CampaignParseInput,
     CampaignParseOutcome,
+    CampaignRiskItem,
     CampaignStatus,
     CampaignStatusUpdateRequest,
     CampaignUpdateRequest,
+    CampaignValidationRequest,
+    CampaignValidationResponse,
     StructuredCampaignConfig,
 )
-from backend.app.domains.promotions.models import Campaign, CampaignRule
+from backend.app.domains.products.models import Product
+from backend.app.domains.promotions.models import Campaign, CampaignRule, Coupon, Promotion
 from backend.app.domains.retailers.lookup import DEFAULT_RETAILER_CODE, resolve_retailer
+from backend.app.domains.retailers.models import Store
 from backend.app.schemas.catalog import CampaignRuleSummary
 
 logger = structlog.get_logger(__name__)
@@ -38,9 +43,7 @@ _SLUG_RE = re.compile(r"[^A-Z0-9]+")
 def build_campaign_rule_specs(config: StructuredCampaignConfig) -> tuple[dict[str, Any], ...]:
     """Build deterministic CampaignRule rows derived strictly from a validated config."""
     categories_text = (
-        ", ".join(config.eligible_categories)
-        if config.eligible_categories
-        else "All categories"
+        ", ".join(config.eligible_categories) if config.eligible_categories else "All categories"
     )
     margin_text = (
         f"{config.minimum_margin_percent}%"
@@ -61,6 +64,11 @@ def build_campaign_rule_specs(config: StructuredCampaignConfig) -> tuple[dict[st
                 "discount_type": config.discount_type,
                 "discount_value": config.model_dump(mode="json")["discount_value"],
                 "eligible_categories": list(config.eligible_categories),
+                "eligible_product_skus": list(config.eligible_product_skus),
+                "minimum_cart_value": config.model_dump(mode="json")["minimum_cart_value"],
+                "maximum_discount_amount": config.model_dump(mode="json")[
+                    "maximum_discount_amount"
+                ],
                 "currency": config.currency,
             },
             "priority": 1,
@@ -75,7 +83,15 @@ def build_campaign_rule_specs(config: StructuredCampaignConfig) -> tuple[dict[st
             ),
             "rule_config": {
                 "allow_loyalty_coupon": config.allow_loyalty_coupon,
+                "coupon_code": config.coupon_code,
+                "coupon_discount_type": config.coupon_discount_type,
+                "coupon_discount_value": config.model_dump(mode="json")["coupon_discount_value"],
+                "coupon_eligibility": config.coupon_eligibility,
+                "coupon_max_uses": config.coupon_max_uses,
+                "coupon_per_customer_limit": config.coupon_per_customer_limit,
                 "loyalty_points_enabled": config.loyalty_points_enabled,
+                "loyalty_points_earned": config.loyalty_points_earned,
+                "loyalty_redemption_conditions": config.loyalty_redemption_conditions,
                 "refund_points_reversal": config.refund_points_reversal,
             },
             "priority": 2,
@@ -91,9 +107,12 @@ def build_campaign_rule_specs(config: StructuredCampaignConfig) -> tuple[dict[st
             "rule_config": {
                 "inventory_validation": config.inventory_validation,
                 "price_validation": config.price_validation,
-                "minimum_margin_percent": config.model_dump(mode="json")[
-                    "minimum_margin_percent"
-                ],
+                "minimum_margin_percent": config.model_dump(mode="json")["minimum_margin_percent"],
+                "applicable_channels": list(config.applicable_channels),
+                "channel_restrictions": list(config.channel_restrictions),
+                "customer_eligibility": config.customer_eligibility,
+                "promotion_priority": config.promotion_priority,
+                "rule_combinations": list(config.rule_combinations),
             },
             "priority": 3,
         },
@@ -130,6 +149,184 @@ class CampaignService:
             warnings=outcome.warnings,
         )
 
+    async def validate_configuration(
+        self,
+        payload: CampaignValidationRequest,
+        *,
+        retailer_code: str = DEFAULT_RETAILER_CODE,
+    ) -> CampaignValidationResponse:
+        """Check campaign structure and price risks using the retailer's current catalog."""
+        retailer = await resolve_retailer(self.session, retailer_code)
+        config = payload.structured_config
+        products = list(
+            (
+                await self.session.scalars(
+                    select(Product).where(
+                        Product.retailer_id == retailer.id,
+                        Product.is_active.is_(True),
+                    )
+                )
+            ).all()
+        )
+        available_channels = set(
+            (
+                await self.session.scalars(
+                    select(Store.channel_type).where(
+                        Store.retailer_id == retailer.id,
+                        Store.is_active.is_(True),
+                    )
+                )
+            ).all()
+        )
+        selected_channels = set(config.applicable_channels) or available_channels
+        unsupported_channels = sorted(selected_channels - available_channels)
+        risks: list[CampaignRiskItem] = []
+        checks = [
+            "Campaign fields passed strict schema validation.",
+            (
+                "Evaluation used current selling price and unit cost from this retailer's "
+                "active catalog."
+            ),
+        ]
+
+        if unsupported_channels:
+            risks.append(
+                CampaignRiskItem(
+                    code="CHANNEL_NOT_CONFIGURED",
+                    severity="warning",
+                    message=(
+                        "One or more selected channels are not configured for this retailer: "
+                        + ", ".join(unsupported_channels)
+                    ),
+                    basis=(
+                        f"Configured channels: {', '.join(sorted(available_channels)) or 'none'}."
+                    ),
+                )
+            )
+
+        eligible_products = [
+            product
+            for product in products
+            if not (config.eligible_categories or config.eligible_product_skus)
+            or product.category in config.eligible_categories
+            or product.sku in config.eligible_product_skus
+        ]
+        if not eligible_products:
+            risks.append(
+                CampaignRiskItem(
+                    code="NO_MATCHING_PRODUCTS",
+                    severity="warning",
+                    message="The selected categories and SKUs match no active retailer products.",
+                    basis="Product matching used exact category and SKU values from the catalog.",
+                )
+            )
+
+        if config.allow_loyalty_coupon:
+            risks.append(
+                CampaignRiskItem(
+                    code="DISCOUNT_STACKING_ALLOWED",
+                    severity="warning",
+                    message=(
+                        "The campaign allows its loyalty coupon to combine with the main offer."
+                    ),
+                    basis="Based on the saved coupon-stacking rule.",
+                )
+            )
+        if config.loyalty_points_enabled and not config.refund_points_reversal:
+            risks.append(
+                CampaignRiskItem(
+                    code="LOYALTY_REFUND_REVERSAL_DISABLED",
+                    severity="warning",
+                    message=(
+                        "Loyalty points are earned, but the campaign does not reverse them "
+                        "on refunds."
+                    ),
+                    basis="Based on the saved loyalty earn and refund-reversal rules.",
+                )
+            )
+
+        below_cost_products: list[str] = []
+        for product in eligible_products:
+            price = product.current_selling_price
+            main_discount = self._discount_amount(
+                price, config.discount_type, config.discount_value
+            )
+            coupon_discount = Decimal("0.00")
+            if (
+                config.allow_loyalty_coupon
+                and config.coupon_discount_type is not None
+                and config.coupon_discount_value is not None
+            ):
+                remaining = max(Decimal("0.00"), price - main_discount)
+                coupon_discount = self._discount_amount(
+                    remaining,
+                    config.coupon_discount_type,
+                    config.coupon_discount_value,
+                )
+            total_discount = main_discount + coupon_discount
+            if config.maximum_discount_amount is not None:
+                total_discount = min(total_discount, config.maximum_discount_amount)
+            final_price = max(Decimal("0.00"), price - total_discount)
+            if final_price < product.cost_price:
+                below_cost_products.append(
+                    f"{product.sku} ({retailer.currency} {final_price:.2f} vs cost "
+                    f"{retailer.currency} {product.cost_price:.2f})"
+                )
+
+        if below_cost_products:
+            risks.append(
+                CampaignRiskItem(
+                    code="POTENTIAL_BELOW_COST_PRICE",
+                    severity="critical",
+                    message=(
+                        "The configured discounts may reduce the selling price below product cost."
+                    ),
+                    basis="Estimated per unit from current catalog prices: "
+                    + "; ".join(below_cost_products[:10])
+                    + ".",
+                )
+            )
+
+        if config.minimum_cart_value is not None:
+            checks.append(
+                "Minimum cart value is configured; cart eligibility is evaluated at checkout."
+            )
+        if config.coupon_code and config.coupon_discount_value is None:
+            risks.append(
+                CampaignRiskItem(
+                    code="COUPON_VALUE_UNSPECIFIED",
+                    severity="warning",
+                    message="A coupon code is configured without a discount value.",
+                    basis="The coupon rule is incomplete, so its price impact was not evaluated.",
+                )
+            )
+        checks.append(
+            "This pre-check does not issue a READY/BLOCKED verdict; run a simulation for "
+            "safety findings."
+        )
+        return CampaignValidationResponse(
+            configuration_valid=True,
+            checks=checks,
+            risks=risks,
+            evaluated_product_count=len(eligible_products),
+        )
+
+    @staticmethod
+    def _discount_amount(
+        price: Decimal,
+        discount_type: str,
+        discount_value: Decimal,
+    ) -> Decimal:
+        raw = (
+            price * discount_value / Decimal("100")
+            if discount_type == "percentage"
+            else discount_value
+        )
+        return min(
+            price,
+            max(Decimal("0.00"), raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        )
+
     async def create_campaign(
         self,
         payload: CampaignCreateRequest,
@@ -140,9 +337,7 @@ class CampaignService:
         retailer = await resolve_retailer(self.session, retailer_code)
 
         if payload.structured_config is not None:
-            config = StructuredCampaignConfig.model_validate(
-                payload.structured_config.model_dump()
-            )
+            config = StructuredCampaignConfig.model_validate(payload.structured_config.model_dump())
             parser_provider = "manual_override"
         else:
             parsed = await self.parse_preview(
@@ -175,9 +370,7 @@ class CampaignService:
             status=payload.status,
             allow_stacking=config.allow_loyalty_coupon,
             max_discount_pct=(
-                config.discount_value
-                if config.discount_type == "percentage"
-                else Decimal("100.00")
+                config.discount_value if config.discount_type == "percentage" else Decimal("100.00")
             ),
             min_margin_floor_pct=(
                 config.minimum_margin_percent
@@ -193,6 +386,7 @@ class CampaignService:
         await self.session.flush()
 
         await self._sync_campaign_rules(campaign=campaign, config=config)
+        await self.sync_campaign_promotions(campaign=campaign, config=config)
         await self.session.commit()
 
         logger.info(
@@ -292,6 +486,7 @@ class CampaignService:
             )
             campaign.structured_config = next_config.model_dump(mode="json")
             await self._sync_campaign_rules(campaign=campaign, config=next_config)
+            await self.sync_campaign_promotions(campaign=campaign, config=next_config)
 
         campaign.updated_at = utc_now()
         await self.session.commit()
@@ -322,6 +517,24 @@ class CampaignService:
             )
 
         campaign.status = payload.status
+        promotions = list(
+            (
+                await self.session.scalars(
+                    select(Promotion).where(Promotion.campaign_id == campaign.id)
+                )
+            ).all()
+        )
+        for promotion in promotions:
+            promotion.is_active = payload.status not in {"paused", "archived"}
+            coupons = list(
+                (
+                    await self.session.scalars(
+                        select(Coupon).where(Coupon.promotion_id == promotion.id)
+                    )
+                ).all()
+            )
+            for coupon in coupons:
+                coupon.is_active = promotion.is_active
         campaign.updated_at = utc_now()
         await self.session.commit()
 
@@ -396,6 +609,189 @@ class CampaignService:
                     )
                 )
         await self.session.flush()
+
+    async def sync_campaign_promotions(
+        self,
+        *,
+        campaign: Campaign,
+        config: StructuredCampaignConfig,
+    ) -> None:
+        """Persist the campaign's declarative offers and coupon in the simulation catalog."""
+        campaign_code = campaign.code[:48]
+        base_promotion_code = f"{campaign_code}-OFFER"
+        loyalty_promotion_code = f"{campaign_code}-LOYALTY"
+        base_coupon_code = f"{campaign_code}-BASE"
+        active = campaign.status not in {"paused", "archived"}
+        channel = config.applicable_channels[0] if len(config.applicable_channels) == 1 else "all"
+
+        base_promotion = await self.session.scalar(
+            select(Promotion).where(
+                Promotion.retailer_id == campaign.retailer_id,
+                Promotion.code == base_promotion_code,
+            )
+        )
+        if base_promotion is None:
+            base_promotion = Promotion(
+                retailer_id=campaign.retailer_id,
+                campaign_id=campaign.id,
+                code=base_promotion_code,
+                name=f"{campaign.name} offer",
+                discount_type=config.discount_type,
+                discount_value=config.discount_value,
+                stackable=config.allow_loyalty_coupon,
+                priority=config.promotion_priority,
+                applicable_channel=channel,
+                starts_at=campaign.starts_at,
+                ends_at=campaign.ends_at,
+                is_active=active,
+            )
+            self.session.add(base_promotion)
+            await self.session.flush()
+        else:
+            base_promotion.campaign_id = campaign.id
+            base_promotion.name = f"{campaign.name} offer"
+            base_promotion.discount_type = config.discount_type
+            base_promotion.discount_value = config.discount_value
+            base_promotion.stackable = config.allow_loyalty_coupon
+            base_promotion.priority = config.promotion_priority
+            base_promotion.applicable_channel = channel
+            base_promotion.starts_at = campaign.starts_at
+            base_promotion.ends_at = campaign.ends_at
+            base_promotion.is_active = active
+
+        await self._sync_campaign_coupon(
+            campaign=campaign,
+            promotion=base_promotion,
+            code=base_coupon_code,
+            single_use=False,
+            max_uses=None,
+            per_customer_limit=None,
+            active=active,
+        )
+
+        existing_loyalty = await self.session.scalar(
+            select(Promotion).where(
+                Promotion.retailer_id == campaign.retailer_id,
+                Promotion.code == loyalty_promotion_code,
+            )
+        )
+        coupon_enabled = (
+            bool(config.coupon_code)
+            and config.coupon_discount_type is not None
+            and config.coupon_discount_value is not None
+        )
+        if not coupon_enabled:
+            if existing_loyalty is not None:
+                existing_loyalty.is_active = False
+                coupons = list(
+                    (
+                        await self.session.scalars(
+                            select(Coupon).where(Coupon.promotion_id == existing_loyalty.id)
+                        )
+                    ).all()
+                )
+                for coupon in coupons:
+                    coupon.is_active = False
+            await self.session.flush()
+            return
+
+        assert config.coupon_discount_type is not None
+        assert config.coupon_discount_value is not None
+        if existing_loyalty is None:
+            existing_loyalty = Promotion(
+                retailer_id=campaign.retailer_id,
+                campaign_id=campaign.id,
+                code=loyalty_promotion_code,
+                name=f"{campaign.name} loyalty coupon",
+                discount_type=config.coupon_discount_type,
+                discount_value=config.coupon_discount_value,
+                stackable=config.allow_loyalty_coupon,
+                priority=config.promotion_priority + 1,
+                applicable_channel=channel,
+                starts_at=campaign.starts_at,
+                ends_at=campaign.ends_at,
+                is_active=active,
+            )
+            self.session.add(existing_loyalty)
+            await self.session.flush()
+        else:
+            existing_loyalty.campaign_id = campaign.id
+            existing_loyalty.name = f"{campaign.name} loyalty coupon"
+            existing_loyalty.discount_type = config.coupon_discount_type
+            existing_loyalty.discount_value = config.coupon_discount_value
+            existing_loyalty.stackable = config.allow_loyalty_coupon
+            existing_loyalty.priority = config.promotion_priority + 1
+            existing_loyalty.applicable_channel = channel
+            existing_loyalty.starts_at = campaign.starts_at
+            existing_loyalty.ends_at = campaign.ends_at
+            existing_loyalty.is_active = active
+
+        await self._sync_campaign_coupon(
+            campaign=campaign,
+            promotion=existing_loyalty,
+            code=config.coupon_code or "",
+            single_use=config.coupon_per_customer_limit == 1,
+            max_uses=config.coupon_max_uses,
+            per_customer_limit=config.coupon_per_customer_limit,
+            active=active,
+        )
+        await self.session.flush()
+
+    async def _sync_campaign_coupon(
+        self,
+        *,
+        campaign: Campaign,
+        promotion: Promotion,
+        code: str,
+        single_use: bool,
+        max_uses: int | None,
+        per_customer_limit: int | None,
+        active: bool,
+    ) -> None:
+        existing_codes = list(
+            (
+                await self.session.scalars(
+                    select(Coupon).where(
+                        Coupon.retailer_id == campaign.retailer_id,
+                        Coupon.promotion_id == promotion.id,
+                    )
+                )
+            ).all()
+        )
+        coupon = next((item for item in existing_codes if item.code == code), None)
+        code_owner = await self.session.scalar(
+            select(Coupon).where(
+                Coupon.retailer_id == campaign.retailer_id,
+                Coupon.code == code,
+            )
+        )
+        if code_owner is not None and code_owner.promotion_id != promotion.id:
+            raise ConflictError(
+                message=f"Coupon code '{code}' is already assigned to another campaign.",
+                code="COUPON_CODE_EXISTS",
+            )
+        for old_coupon in existing_codes:
+            if old_coupon.code != code:
+                old_coupon.is_active = False
+        if coupon is None:
+            coupon = Coupon(
+                retailer_id=campaign.retailer_id,
+                promotion_id=promotion.id,
+                code=code,
+                single_use=single_use,
+                max_uses=max_uses,
+                uses_count=0,
+                per_customer_limit=per_customer_limit,
+                expires_at=campaign.ends_at,
+                is_active=active,
+            )
+            self.session.add(coupon)
+        else:
+            coupon.single_use = single_use
+            coupon.max_uses = max_uses
+            coupon.per_customer_limit = per_customer_limit
+            coupon.expires_at = campaign.ends_at
+            coupon.is_active = active
 
     async def _load_campaign(
         self, retailer_id: uuid.UUID, campaign_ref: str | uuid.UUID

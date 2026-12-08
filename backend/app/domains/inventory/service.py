@@ -17,6 +17,7 @@ from backend.app.domains.retailers.lookup import (
     DEFAULT_RETAILER_CODE,
     resolve_product,
     resolve_retailer,
+    resolve_retailer_by_id,
 )
 from backend.app.domains.simulation.modes import SimulationMode
 from backend.app.schemas.catalog import SharedInventoryItem
@@ -75,9 +76,14 @@ class InventoryService:
         self,
         *,
         retailer_code: str = DEFAULT_RETAILER_CODE,
+        retailer_id: uuid.UUID | None = None,
     ) -> list[SharedInventoryItem]:
         """List shared omnichannel inventory positions for all products."""
-        retailer = await resolve_retailer(self.session, retailer_code)
+        retailer = (
+            await resolve_retailer_by_id(self.session, retailer_id)
+            if retailer_id is not None
+            else await resolve_retailer(self.session, retailer_code)
+        )
         stmt = (
             select(Inventory, Product)
             .join(Product, Inventory.product_id == Product.id)
@@ -92,9 +98,14 @@ class InventoryService:
         product_ref: str | uuid.UUID,
         *,
         retailer_code: str = DEFAULT_RETAILER_CODE,
+        retailer_id: uuid.UUID | None = None,
     ) -> SharedInventoryItem:
         """Fetch shared inventory position for a specific product UUID or SKU."""
-        retailer = await resolve_retailer(self.session, retailer_code)
+        retailer = (
+            await resolve_retailer_by_id(self.session, retailer_id)
+            if retailer_id is not None
+            else await resolve_retailer(self.session, retailer_code)
+        )
         product = await resolve_product(self.session, retailer.id, product_ref)
         inv = await self._load_inventory_row(retailer.id, product.id)
         return self._to_schema(inv, product)

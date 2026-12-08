@@ -18,7 +18,7 @@ from backend.app.domains.campaigns.parser import (
     DeterministicRuleCampaignParser,
 )
 from backend.app.domains.campaigns.schemas import CampaignParseInput, StructuredCampaignConfig
-from backend.app.domains.campaigns.service import build_campaign_rule_specs
+from backend.app.domains.campaigns.service import CampaignService, build_campaign_rule_specs
 from backend.app.domains.inventory.models import Inventory
 from backend.app.domains.loyalty.models import LoyaltyAccount
 from backend.app.domains.products.models import Product
@@ -630,20 +630,37 @@ async def seed_urbanstyle_data(session: AsyncSession) -> SeedResult:
             Campaign.code == "WEEKEND-SALE",
         )
     )
-    if weekend_campaign is None:
-        weekend_parsed = await DeterministicRuleCampaignParser().parse_campaign(
-            CampaignParseInput(
-                campaign_name=DEFAULT_CAMPAIGN_NAME,
-                description=DEFAULT_CAMPAIGN_DESCRIPTION,
-                currency=retailer.currency,
-            )
+    weekend_description = "30% off selected products plus an additional loyalty coupon."
+    weekend_parsed = await DeterministicRuleCampaignParser().parse_campaign(
+        CampaignParseInput(
+            campaign_name=DEFAULT_CAMPAIGN_NAME,
+            description=DEFAULT_CAMPAIGN_DESCRIPTION,
+            currency=retailer.currency,
         )
-        w_cfg = weekend_parsed.config
+    )
+    w_cfg = weekend_parsed.config.model_copy(
+        update={
+            "eligible_categories": [],
+            "eligible_product_skus": ["US-FASH-004"],
+            "applicable_channels": ["ecommerce", "physical_store"],
+            "coupon_code": "URBANLOYALTY30",
+            "coupon_discount_type": "percentage",
+            "coupon_discount_value": Decimal("30"),
+            "coupon_eligibility": "UrbanStyle loyalty members",
+            "coupon_max_uses": 500,
+            "coupon_per_customer_limit": 1,
+            "loyalty_points_earned": 1,
+            "loyalty_redemption_conditions": (
+                "Eligible loyalty members may redeem available points."
+            ),
+        }
+    )
+    if weekend_campaign is None:
         weekend_campaign = Campaign(
             retailer_id=retailer.id,
             code="WEEKEND-SALE",
             name=DEFAULT_CAMPAIGN_NAME,
-            description=DEFAULT_CAMPAIGN_DESCRIPTION,
+            description=weekend_description,
             campaign_type="weekend_flash_sale",
             status="draft",
             allow_stacking=w_cfg.allow_loyalty_coupon,
@@ -654,7 +671,22 @@ async def seed_urbanstyle_data(session: AsyncSession) -> SeedResult:
         )
         session.add(weekend_campaign)
         await session.flush()
-        for w_rule in build_campaign_rule_specs(w_cfg):
+    elif not weekend_campaign.structured_config.get(
+        "eligible_product_skus"
+    ) and not weekend_campaign.structured_config.get("coupon_code"):
+        weekend_campaign.description = weekend_description
+        weekend_campaign.structured_config = w_cfg.model_dump(mode="json")
+        weekend_campaign.allow_stacking = w_cfg.allow_loyalty_coupon
+        weekend_campaign.max_discount_pct = w_cfg.discount_value
+
+    for w_rule in build_campaign_rule_specs(w_cfg):
+        existing_rule = await session.scalar(
+            select(CampaignRule).where(
+                CampaignRule.campaign_id == weekend_campaign.id,
+                CampaignRule.rule_code == w_rule["rule_code"],
+            )
+        )
+        if existing_rule is None:
             session.add(
                 CampaignRule(
                     campaign_id=weekend_campaign.id,
@@ -667,6 +699,17 @@ async def seed_urbanstyle_data(session: AsyncSession) -> SeedResult:
                     is_active=True,
                 )
             )
+        else:
+            existing_rule.rule_type = str(w_rule["rule_type"])
+            existing_rule.description = str(w_rule["description"])
+            existing_rule.rule_config = dict(w_rule["rule_config"])
+            existing_rule.priority = int(w_rule["priority"])
+
+    if weekend_campaign.structured_config.get("coupon_code"):
+        await CampaignService(session).sync_campaign_promotions(
+            campaign=weekend_campaign,
+            config=StructuredCampaignConfig.model_validate(weekend_campaign.structured_config),
+        )
 
     promo_specs: tuple[dict[str, Any], ...] = (
         {

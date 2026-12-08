@@ -57,6 +57,25 @@ class ShopperPersona(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     shoppers: Mapped[list["Shopper"]] = relationship(back_populates="persona")
 
 
+class ShopperCohortConfiguration(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Persist the retailer-scoped active virtual shopper population and run settings."""
+
+    __tablename__ = "shopper_cohort_configurations"
+    __table_args__ = (
+        UniqueConstraint("retailer_id", name="uq_shopper_cohort_configurations_retailer"),
+    )
+
+    retailer_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("retailers.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    configuration: Mapped[dict[str, Any]] = mapped_column(
+        JSONType, nullable=False, default=dict
+    )
+
+
 class Shopper(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Concrete synthetic shopper actor operating in simulated retail channels."""
 

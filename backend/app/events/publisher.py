@@ -65,6 +65,22 @@ class ReliableEventPublisher:
         )
         session.add(row)
         await session.flush()
+        public_record = {
+            "id": str(row.id),
+            "simulation_id": str(simulation_id),
+            "shopper_id": str(shopper_id) if shopper_id is not None else None,
+            "store_id": str(store_id) if store_id is not None else None,
+            "sequence_num": next_seq,
+            "event_type": event_type,
+            "channel_type": channel_type,
+            "command_name": command_name,
+            "status": status,
+            "payload": sanitized_payload,
+            "state_before": dict(state_before or {}),
+            "state_after": dict(state_after or {}),
+            "correlation_id": correlation_id,
+            "created_at": row.created_at.isoformat(),
+        }
         await session.commit()
 
         stream_type = stream_event_type or event_type
@@ -75,6 +91,7 @@ class ReliableEventPublisher:
                 "simulation_id": str(simulation_id),
                 "sequence_num": next_seq,
                 **sanitized_payload,
+                "record": public_record,
             },
         )
         return row

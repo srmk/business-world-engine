@@ -44,6 +44,36 @@ class StartSimulationRequest(CreateSimulationRequest):
     execute_in_background: bool = False
 
 
+class SimulationReviewValidationRequest(BaseModel):
+    """Select the saved campaign to validate before a simulation can be launched."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    campaign_id: str = Field(min_length=1, max_length=64)
+
+
+class ReviewedSimulationLaunchRequest(StartSimulationRequest):
+    """Launch request that requires a saved campaign and validated review configuration."""
+
+    campaign_id: str = Field(min_length=1, max_length=64)
+
+
+class SimulationReviewValidationResponse(BaseModel):
+    """Structural readiness of saved simulation inputs, not safety-check outcomes."""
+
+    retailer_name: str
+    campaign_id: str | None = None
+    campaign_name: str | None = None
+    configuration_valid: bool
+    errors: list[str] = Field(default_factory=list)
+    product_count: int
+    expected_shopper_count: int | None = None
+    active_shopper_count: int = 0
+    persona_counts: dict[str, int] = Field(default_factory=dict)
+    channel_distribution: dict[str, int] = Field(default_factory=dict)
+    checked_at: datetime
+
+
 class ShopperSessionResponse(BaseModel):
     """Distinct shopper runtime session summary."""
 
@@ -107,6 +137,9 @@ class SimulationStatusResponse(BaseModel):
     """Focused simulation lifecycle status summary for live polling dashboards."""
 
     id: uuid.UUID
+    name: str
+    campaign_id: uuid.UUID
+    campaign_name: str | None = None
     status: str
     current_stage: str
     progress_pct: int
@@ -116,6 +149,7 @@ class SimulationStatusResponse(BaseModel):
     total_events: int
     error_message: str | None = None
     shopper_status_counts: dict[str, int] = Field(default_factory=dict)
+    created_at: datetime
     started_at: datetime | None = None
     analyzing_at: datetime | None = None
     completed_at: datetime | None = None
@@ -126,7 +160,7 @@ class InvariantCheckResultResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-    id: uuid.UUID
+    id: uuid.UUID | None = None
     simulation_id: uuid.UUID
     invariant_id: uuid.UUID
     check_code: str

@@ -719,29 +719,45 @@ class AutonomousShopperAgent:
             "error_code": error_code,
         }
         async with self.db_manager.session() as session:
-            session.add(
-                SimulationEvent(
-                    simulation_id=ctx.simulation_id,
-                    retailer_id=ctx.retailer_id,
-                    shopper_id=ctx.shopper_id,
-                    store_id=ctx.store_id,
-                    sequence_num=step_num,
-                    event_type="shopper.tool_executed",
-                    channel_type=ctx.active_channel,
-                    command_name=tool_name,
-                    status="success" if ok else "failed",
-                    payload=public_payload,
-                    state_before=state_before,
-                    state_after=state_after,
-                    correlation_id=ctx.correlation_id,
-                )
+            event = SimulationEvent(
+                simulation_id=ctx.simulation_id,
+                retailer_id=ctx.retailer_id,
+                shopper_id=ctx.shopper_id,
+                store_id=ctx.store_id,
+                sequence_num=step_num,
+                event_type="shopper.tool_executed",
+                channel_type=ctx.active_channel,
+                command_name=tool_name,
+                status="success" if ok else "failed",
+                payload=public_payload,
+                state_before=state_before,
+                state_after=state_after,
+                correlation_id=ctx.correlation_id,
             )
+            session.add(event)
+            await session.flush()
+            public_record = {
+                "id": str(event.id),
+                "simulation_id": str(ctx.simulation_id),
+                "shopper_id": str(ctx.shopper_id),
+                "store_id": str(ctx.store_id),
+                "sequence_num": step_num,
+                "event_type": "shopper.tool_executed",
+                "channel_type": ctx.active_channel,
+                "command_name": tool_name,
+                "status": "success" if ok else "failed",
+                "payload": public_payload,
+                "state_before": state_before,
+                "state_after": state_after,
+                "correlation_id": ctx.correlation_id,
+                "created_at": event.created_at.isoformat(),
+            }
             await session.commit()
 
         await self.event_bus.publish(
             StreamEvent(
                 topic=str(ctx.simulation_id),
                 event_type="shopper.tool_executed",
-                payload=public_payload,
+                payload={**public_payload, "record": public_record},
             )
         )

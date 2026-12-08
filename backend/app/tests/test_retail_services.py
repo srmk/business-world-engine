@@ -393,6 +393,12 @@ async def test_concurrent_last_unit_race_vulnerable_vs_fixed_via_api(tmp_path: P
 
 
 def test_all_retail_api_endpoints_end_to_end(client: TestClient) -> None:
+    demo = client.post("/api/v1/auth/demo")
+    assert demo.status_code == 200
+    client.headers.update(
+        {"Authorization": f"Bearer {demo.json()['data']['access_token']}"}
+    )
+
     # GET /api/products & GET /api/products/{id}
     prods = client.get("/api/products")
     assert prods.status_code == 200

@@ -364,6 +364,12 @@ async def test_all_entity_relationships_and_shared_inventory_fk_integrity(
 
 
 def test_catalog_endpoints_serve_seeded_urbanstyle_from_sqlite(client: TestClient) -> None:
+    demo = client.post("/api/v1/auth/demo")
+    assert demo.status_code == 200
+    client.headers.update(
+        {"Authorization": f"Bearer {demo.json()['data']['access_token']}"}
+    )
+
     retailer_res = client.get("/api/v1/retailer")
     assert retailer_res.status_code == 200
     retailer_body = retailer_res.json()

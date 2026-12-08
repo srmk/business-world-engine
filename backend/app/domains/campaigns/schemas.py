@@ -19,6 +19,7 @@ from backend.app.schemas.catalog import CampaignRuleSummary
 
 CampaignStatus = Literal["draft", "active", "paused", "archived"]
 CampaignDiscountType = Literal["percentage", "fixed_amount"]
+CampaignChannel = Literal["ecommerce", "physical_store", "pos", "marketplace", "mobile_app"]
 
 _UNSAFE_CODE_RE = re.compile(
     r"(?:__import__|eval\s*\(|exec\s*\(|<\s*script|;\s*drop\s+table|\bsubprocess\b)",
@@ -43,15 +44,29 @@ class StructuredCampaignConfig(BaseModel):
     discount_type: CampaignDiscountType = "percentage"
     discount_value: Decimal = Field(..., ge=Decimal("0"))
     eligible_categories: list[str] = Field(default_factory=list)
+    eligible_product_skus: list[str] = Field(default_factory=list)
+    applicable_channels: list[CampaignChannel] = Field(default_factory=list)
+    minimum_cart_value: Decimal | None = Field(default=None, ge=Decimal("0"))
+    maximum_discount_amount: Decimal | None = Field(default=None, ge=Decimal("0"))
     allow_loyalty_coupon: bool = True
+    coupon_code: str | None = Field(default=None, max_length=64)
+    coupon_discount_type: CampaignDiscountType | None = None
+    coupon_discount_value: Decimal | None = Field(default=None, ge=Decimal("0"))
+    coupon_eligibility: str | None = Field(default=None, max_length=500)
+    coupon_max_uses: int | None = Field(default=None, ge=1)
+    coupon_per_customer_limit: int | None = Field(default=None, ge=1)
     loyalty_points_enabled: bool = True
+    loyalty_points_earned: int = Field(default=1, ge=0, le=100000)
+    loyalty_redemption_conditions: str = Field(default="", max_length=1000)
     currency: str = Field(default="INR", min_length=3, max_length=10)
-    minimum_margin_percent: Decimal | None = Field(
-        default=None, ge=Decimal("0"), le=Decimal("100")
-    )
+    minimum_margin_percent: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("100"))
     inventory_validation: bool = True
     price_validation: bool = True
     refund_points_reversal: bool = True
+    channel_restrictions: list[CampaignChannel] = Field(default_factory=list)
+    customer_eligibility: str = Field(default="", max_length=1000)
+    promotion_priority: int = Field(default=1, ge=1, le=1000)
+    rule_combinations: list[str] = Field(default_factory=list)
 
     @field_validator("campaign_name")
     @classmethod
@@ -88,16 +103,55 @@ class StructuredCampaignConfig(BaseModel):
                 result.append(cleaned)
         return result
 
+    @field_validator("eligible_product_skus")
+    @classmethod
+    def clean_skus(cls, value: list[str]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            cleaned = raw.strip().upper()
+            if not cleaned:
+                continue
+            if _UNSAFE_CODE_RE.search(cleaned):
+                raise ValueError("eligible_product_skus contains disallowed content.")
+            if cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
+    @field_validator("coupon_code")
+    @classmethod
+    def clean_coupon_code(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{2,64}", cleaned):
+            raise ValueError(
+                "coupon_code may only contain letters, numbers, underscores, and hyphens."
+            )
+        return cleaned
+
     @model_validator(mode="after")
     def validate_discount_bounds(self) -> "StructuredCampaignConfig":
         if self.discount_type == "percentage" and self.discount_value > Decimal("100"):
             raise ValueError("Percentage discount_value cannot exceed 100.")
+        if (
+            self.coupon_discount_type == "percentage"
+            and self.coupon_discount_value is not None
+            and self.coupon_discount_value > Decimal("100")
+        ):
+            raise ValueError("Percentage coupon_discount_value cannot exceed 100.")
         return self
 
-    @field_serializer("discount_value", when_used="json")
-    def serialize_discount_value(self, value: Decimal) -> int | float:
+    @field_serializer(
+        "discount_value",
+        "minimum_cart_value",
+        "maximum_discount_amount",
+        "coupon_discount_value",
+        when_used="json",
+    )
+    def serialize_decimal(self, value: Decimal | None) -> int | float | None:
         serialized = _serialize_decimal_number(value)
-        assert serialized is not None
         return serialized
 
     @field_serializer("minimum_margin_percent", when_used="json")
@@ -139,6 +193,16 @@ class CampaignCreateRequest(BaseModel):
     ends_at: datetime | None = None
     structured_config: StructuredCampaignConfig | None = None
 
+    @model_validator(mode="after")
+    def validate_campaign_window(self) -> "CampaignCreateRequest":
+        if (
+            self.starts_at is not None
+            and self.ends_at is not None
+            and self.ends_at <= self.starts_at
+        ):
+            raise ValueError("ends_at must be later than starts_at.")
+        return self
+
 
 class CampaignUpdateRequest(BaseModel):
     """Edit campaign details, plain-English brief, status, or structured rules."""
@@ -153,6 +217,40 @@ class CampaignUpdateRequest(BaseModel):
     ends_at: datetime | None = None
     reparse_from_description: bool = False
     structured_config: StructuredCampaignConfig | None = None
+
+    @model_validator(mode="after")
+    def validate_campaign_window(self) -> "CampaignUpdateRequest":
+        if (
+            self.starts_at is not None
+            and self.ends_at is not None
+            and self.ends_at <= self.starts_at
+        ):
+            raise ValueError("ends_at must be later than starts_at.")
+        return self
+
+
+class CampaignValidationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    structured_config: StructuredCampaignConfig
+
+
+class CampaignRiskItem(BaseModel):
+    code: str
+    severity: Literal["info", "warning", "critical"]
+    message: str
+    basis: str
+    preliminary: bool = True
+
+
+class CampaignValidationResponse(BaseModel):
+    """Deterministic configuration checks, not a launch-readiness decision."""
+
+    configuration_valid: bool = True
+    checks: list[str] = Field(default_factory=list)
+    risks: list[CampaignRiskItem] = Field(default_factory=list)
+    evaluated_product_count: int = 0
+    safety_verdict: Literal["not_evaluated"] = "not_evaluated"
 
 
 class CampaignStatusUpdateRequest(BaseModel):

@@ -9,7 +9,20 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.ai.agents.persona_generator import ShopperPersonaGeneratorAgent
-from backend.app.domains.agents.models import Shopper, ShopperPersona
+from backend.app.core.exceptions import ConflictError, NotFoundError
+from backend.app.domains.agents.models import (
+    Shopper,
+    ShopperCohortConfiguration,
+    ShopperPersona,
+)
+from backend.app.domains.agents.schemas import (
+    PERSONA_TYPES,
+    BehaviorIntensity,
+    PersonaPopulationSetting,
+    PersonaType,
+    ShopperChannel,
+    ShopperPopulationConfiguration,
+)
 from backend.app.domains.campaigns.schemas import StructuredCampaignConfig
 from backend.app.domains.loyalty.models import LoyaltyAccount
 from backend.app.domains.promotions.models import Campaign
@@ -18,6 +31,7 @@ from backend.app.domains.retailers.lookup import (
     resolve_retailer,
     resolve_store,
 )
+from backend.app.domains.simulation.models import Simulation
 
 logger = structlog.get_logger(__name__)
 
@@ -78,6 +92,36 @@ class PersonaCohortGenerationResponse(BaseModel):
     shoppers: list[ShopperSummaryResponse]
 
 
+def default_population_configuration() -> ShopperPopulationConfiguration:
+    """Return UrbanStyle's supported 20-shopper, four-persona default."""
+    channels: dict[PersonaType, ShopperChannel] = {
+        "coupon_stacker": "ecommerce",
+        "cross_channel_returner": "omnichannel",
+        "flash_buyer": "physical_store",
+        "normal_shopper": "omnichannel",
+    }
+    intensities: dict[PersonaType, BehaviorIntensity] = {
+        "coupon_stacker": "high",
+        "cross_channel_returner": "high",
+        "flash_buyer": "high",
+        "normal_shopper": "medium",
+    }
+    return ShopperPopulationConfiguration(
+        total_shoppers=20,
+        personas=[
+            PersonaPopulationSetting(
+                persona_type=persona_type,
+                enabled=True,
+                shopper_count=5,
+                behavior_intensity=intensities[persona_type],
+                preferred_channel=channels[persona_type],
+            )
+            for persona_type in PERSONA_TYPES
+        ],
+        channel_distribution={"ecommerce": 10, "physical_store": 10},
+    )
+
+
 class ShopperCohortService:
     """Persist and query Gemini-generated personas and shoppers in SQLite."""
 
@@ -95,9 +139,22 @@ class ShopperCohortService:
         payload: GeneratePersonaCohortRequest,
         *,
         retailer_code: str = DEFAULT_RETAILER_CODE,
+        persist_default_configuration: bool = False,
     ) -> PersonaCohortGenerationResponse:
         """Generate 4 personas and 20 shoppers cleanly and persist them in SQLite."""
         retailer = await resolve_retailer(self.session, retailer_code)
+        if payload.simulation_id is not None:
+            simulation = await self.session.scalar(
+                select(Simulation).where(
+                    Simulation.id == payload.simulation_id,
+                    Simulation.retailer_id == retailer.id,
+                )
+            )
+            if simulation is None:
+                raise NotFoundError(
+                    message="Simulation not found for the authenticated retailer.",
+                    code="SIMULATION_NOT_FOUND",
+                )
         web_store = await resolve_store(self.session, retailer.id, channel_type="ecommerce")
         phys_store = await resolve_store(self.session, retailer.id, channel_type="physical_store")
 
@@ -196,6 +253,7 @@ class ShopperCohortService:
                 shopper_row.preferred_store_id = preferred_store.id
                 shopper_row.profile = s_spec.profile
                 shopper_row.shopping_objective = s_spec.shopping_objective
+                shopper_row.status = "ready"
                 if payload.simulation_id is not None:
                     shopper_row.simulation_id = payload.simulation_id
 
@@ -218,7 +276,26 @@ class ShopperCohortService:
                 )
             generated_handles.append(s_spec.handle)
 
+        stored_configuration = await self.session.scalar(
+            select(ShopperCohortConfiguration).where(
+                ShopperCohortConfiguration.retailer_id == retailer.id
+            )
+        )
+        saved_configuration = (
+            ShopperPopulationConfiguration.model_validate(stored_configuration.configuration)
+            if stored_configuration is not None
+            else (
+                default_population_configuration()
+                if persist_default_configuration
+                else None
+            )
+        )
         await self.session.commit()
+        if saved_configuration is not None:
+            await self.save_population_configuration(
+                saved_configuration,
+                retailer_code=retailer.code,
+            )
 
         logger.info(
             "personas.cohort_persisted",
@@ -249,6 +326,120 @@ class ShopperCohortService:
             shoppers=shoppers,
         )
 
+    async def get_population_configuration(
+        self,
+        *,
+        retailer_code: str = DEFAULT_RETAILER_CODE,
+    ) -> ShopperPopulationConfiguration:
+        retailer = await resolve_retailer(self.session, retailer_code)
+        row = await self.session.scalar(
+            select(ShopperCohortConfiguration).where(
+                ShopperCohortConfiguration.retailer_id == retailer.id
+            )
+        )
+        if row is None:
+            return default_population_configuration()
+        return ShopperPopulationConfiguration.model_validate(row.configuration)
+
+    async def save_population_configuration(
+        self,
+        configuration: ShopperPopulationConfiguration,
+        *,
+        retailer_code: str = DEFAULT_RETAILER_CODE,
+    ) -> ShopperPopulationConfiguration:
+        retailer = await resolve_retailer(self.session, retailer_code)
+        persona_rows = list(
+            (
+                await self.session.scalars(
+                    select(ShopperPersona).where(
+                        ShopperPersona.retailer_id == retailer.id,
+                        ShopperPersona.persona_type.in_(PERSONA_TYPES),
+                    )
+                )
+            ).all()
+        )
+        persona_by_type = {persona.persona_type: persona for persona in persona_rows}
+        if set(persona_by_type) != set(PERSONA_TYPES):
+            raise ConflictError(
+                message="Generate the four backend shopper personas before saving configuration.",
+                code="SHOPPER_POPULATION_NOT_GENERATED",
+            )
+
+        actors = list(
+            (
+                await self.session.scalars(
+                    select(Shopper)
+                    .where(
+                        Shopper.retailer_id == retailer.id,
+                        Shopper.customer_id.like("CUST-%"),
+                    )
+                    .order_by(Shopper.customer_id.asc())
+                )
+            ).all()
+        )
+        if len(actors) < 20:
+            raise ConflictError(
+                message="The generated shopper population is incomplete; generate it again.",
+                code="SHOPPER_POPULATION_INCOMPLETE",
+            )
+
+        remaining = list(actors)
+        assignments: list[tuple[Shopper, ShopperPersona, PersonaPopulationSetting]] = []
+        for setting in configuration.personas:
+            persona = persona_by_type[setting.persona_type]
+            remaining.sort(
+                key=lambda actor: (
+                    actor.persona_id != persona.id,
+                    actor.customer_id,
+                )
+            )
+            selected = remaining[: setting.shopper_count]
+            remaining = remaining[setting.shopper_count :]
+            assignments.extend((actor, persona, setting) for actor in selected)
+
+            persona.preferred_channel = setting.preferred_channel
+            persona.decision_characteristics = {
+                **persona.decision_characteristics,
+                "behavior_intensity": setting.behavior_intensity,
+            }
+            if setting.shopping_objective is not None:
+                persona.shopping_goal = setting.shopping_objective
+
+        online_count = configuration.channel_distribution.ecommerce
+        assignments.sort(key=lambda item: item[0].customer_id)
+        for index, (actor, persona, setting) in enumerate(assignments):
+            actor.persona_id = persona.id
+            actor.status = "ready"
+            actor.shopping_objective = (
+                setting.shopping_objective or persona.shopping_goal or persona.description
+            )
+            actor.profile = {
+                **actor.profile,
+                "assigned_channel": "ecommerce" if index < online_count else "physical_store",
+                "behavior_intensity": setting.behavior_intensity,
+                "population_enabled": True,
+            }
+        for actor in remaining:
+            actor.status = "disabled"
+            actor.profile = {**actor.profile, "population_enabled": False}
+
+        row = await self.session.scalar(
+            select(ShopperCohortConfiguration).where(
+                ShopperCohortConfiguration.retailer_id == retailer.id
+            )
+        )
+        stored = configuration.model_dump(mode="json")
+        if row is None:
+            row = ShopperCohortConfiguration(
+                retailer_id=retailer.id,
+                configuration=stored,
+            )
+            self.session.add(row)
+        else:
+            row.configuration = stored
+        await self.session.commit()
+        return configuration
+
     async def list_personas(
         self,
         *,
@@ -274,7 +465,8 @@ class ShopperCohortService:
         )
         counts: dict[uuid.UUID, int] = {}
         for s in shoppers:
-            counts[s.persona_id] = counts.get(s.persona_id, 0) + 1
+            if s.status == "ready":
+                counts[s.persona_id] = counts.get(s.persona_id, 0) + 1
 
         return [
             PersonaSummaryResponse(
@@ -323,7 +515,9 @@ class ShopperCohortService:
                 customer_id=s.customer_id or s.handle.upper(),
                 handle=s.handle,
                 display_name=s.display_name,
-                preferred_channel=p.preferred_channel,
+                preferred_channel=str(
+                    s.profile.get("assigned_channel", p.preferred_channel)
+                ),
                 profile=dict(s.profile),
                 shopping_objective=s.shopping_objective,
                 loyalty_points_balance=loy.points_balance if loy is not None else 0,

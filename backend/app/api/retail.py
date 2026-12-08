@@ -7,7 +7,10 @@ from fastapi import APIRouter, Depends, Header, Query, Request, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.api.dependencies import get_authenticated_account
+from backend.app.core.exceptions import ConflictError
 from backend.app.database.session import get_db_session
+from backend.app.domains.auth.models import UserAccount
 from backend.app.domains.carts.service import CartService
 from backend.app.domains.inventory.service import InventoryService
 from backend.app.domains.loyalty.service import LoyaltyService
@@ -67,11 +70,18 @@ def _apply_effective_mode[T: BaseModel](payload: T, header_or_query: SimulationM
 async def list_products(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
     category: str | None = None,
     active_only: bool = True,
 ) -> ApiResponse[list[ProductSummary]]:
+    if account.retailer_id is None:
+        raise ConflictError(message="Complete retailer onboarding before using the catalog.")
     service = ProductService(db)
-    data = await service.list_products(category=category, active_only=active_only)
+    data = await service.list_products(
+        category=category,
+        active_only=active_only,
+        retailer_id=account.retailer_id,
+    )
     return ok_response(request, data)
 
 
@@ -84,9 +94,12 @@ async def get_product(
     id: str,
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
 ) -> ApiResponse[ProductSummary]:
+    if account.retailer_id is None:
+        raise ConflictError(message="Complete retailer onboarding before using the catalog.")
     service = ProductService(db)
-    data = await service.get_product(id)
+    data = await service.get_product(id, retailer_id=account.retailer_id)
     return ok_response(request, data)
 
 
@@ -101,9 +114,12 @@ async def get_product(
 async def list_inventory(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
 ) -> ApiResponse[list[SharedInventoryItem]]:
+    if account.retailer_id is None:
+        raise ConflictError(message="Complete retailer onboarding before using inventory.")
     service = InventoryService(db)
-    data = await service.list_inventory()
+    data = await service.list_inventory(retailer_id=account.retailer_id)
     return ok_response(request, data)
 
 
@@ -116,9 +132,15 @@ async def get_product_inventory(
     product_id: str,
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
 ) -> ApiResponse[SharedInventoryItem]:
+    if account.retailer_id is None:
+        raise ConflictError(message="Complete retailer onboarding before using inventory.")
     service = InventoryService(db)
-    data = await service.get_inventory_by_product(product_id)
+    data = await service.get_inventory_by_product(
+        product_id,
+        retailer_id=account.retailer_id,
+    )
     return ok_response(request, data)
 
 

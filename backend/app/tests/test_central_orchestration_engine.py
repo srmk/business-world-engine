@@ -73,6 +73,8 @@ async def test_vulnerable_vs_fixed_campaign_lifecycle_and_all_apis(tmp_path: Pat
             status_data = status_res.json()["data"]
             assert status_data["status"] == "COMPLETED"
             assert status_data["verdict"] == "LAUNCH BLOCKED"
+            assert status_data["campaign_id"] == finished_vuln["campaign_id"]
+            assert status_data["campaign_name"]
             assert sum(status_data["shopper_status_counts"].values()) == 20
 
             shoppers_res = await client.get(f"/api/simulations/{sim_vuln_id}/shoppers")
@@ -125,6 +127,7 @@ async def test_vulnerable_vs_fixed_campaign_lifecycle_and_all_apis(tmp_path: Pat
                 body_text = (await stream_res.aread()).decode("utf-8")
                 assert "simulation.created" in body_text
                 assert "simulation.completed" in body_text
+                assert '"record":' in body_text
 
             # 4. Run the SAME campaign in FIXED mode using /api/simulations/start
             fixed_start = await client.post(

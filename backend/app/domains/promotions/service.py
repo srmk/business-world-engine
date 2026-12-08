@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -89,7 +89,13 @@ class PromotionService:
             .where(Promotion.retailer_id == retailer.id)
         )
         if active_only:
-            stmt = stmt.where(Promotion.is_active.is_(True))
+            stmt = stmt.outerjoin(Campaign, Promotion.campaign_id == Campaign.id).where(
+                Promotion.is_active.is_(True),
+                or_(
+                    Campaign.status == "active",
+                    Promotion.campaign_id.is_(None),
+                ),
+            )
         rows = list((await self.session.scalars(stmt.order_by(Promotion.priority.asc()))).all())
         return [PromotionSummary.model_validate(promo) for promo in rows]
 
@@ -165,6 +171,7 @@ class PromotionService:
         coupon_codes: list[str],
         promotion_codes: list[str],
         mode: SimulationMode,
+        campaign_id: uuid.UUID | None = None,
         extra_fixed_discount: Decimal = Decimal("0.00"),
     ) -> tuple[ApplyPromotionsResponse, list[Coupon]]:
         """Compute discounts and validate stacking/margin rules according to mode."""
@@ -181,27 +188,32 @@ class PromotionService:
             coupon_codes=coupon_codes,
             promotion_codes=promotion_codes,
             mode=mode,
+            campaign_id=campaign_id,
         )
 
-        campaigns = [
-            c
-            for c in (
-                await self.session.scalars(
-                    select(Campaign).where(
-                        Campaign.retailer_id == retailer_id,
-                        Campaign.status == "active",
-                    )
+        if campaign_id is not None:
+            selected_campaign = await self.session.scalar(
+                select(Campaign).where(
+                    Campaign.id == campaign_id,
+                    Campaign.retailer_id == retailer_id,
                 )
-            ).all()
-        ]
+            )
+            campaigns = [selected_campaign] if selected_campaign is not None else []
+        else:
+            campaigns = list(
+                (
+                    await self.session.scalars(
+                        select(Campaign).where(
+                            Campaign.retailer_id == retailer_id,
+                            Campaign.status == "active",
+                        )
+                    )
+                ).all()
+            )
         min_margin_floor_pct = (
-            quantize_money(campaigns[0].min_margin_floor_pct)
-            if campaigns
-            else Decimal("18.00")
+            quantize_money(campaigns[0].min_margin_floor_pct) if campaigns else Decimal("18.00")
         )
-        campaign_allows_stacking = (
-            all(c.allow_stacking for c in campaigns) if campaigns else False
-        )
+        campaign_allows_stacking = all(c.allow_stacking for c in campaigns) if campaigns else False
         max_discount_pct = (
             quantize_money(min(c.max_discount_pct for c in campaigns))
             if campaigns
@@ -408,6 +420,7 @@ class PromotionService:
         coupon_codes: list[str],
         promotion_codes: list[str],
         mode: SimulationMode,
+        campaign_id: uuid.UUID | None = None,
     ) -> list[_PromoCandidate]:
         now = utc_now()
         candidates: list[_PromoCandidate] = []
@@ -454,6 +467,11 @@ class PromotionService:
                 )
 
             promo = coupon.promotion
+            if campaign_id is not None and promo.campaign_id != campaign_id:
+                raise ValidationAppError(
+                    message=f"Coupon '{code}' does not belong to the selected campaign.",
+                    code="COUPON_CAMPAIGN_MISMATCH",
+                )
             self._validate_promotion_window_and_channel(promo, channel_type=channel_type, now=now)
             seen_promo_codes.add(promo.code)
             candidates.append(_PromoCandidate(promotion=promo, coupon=coupon))
@@ -473,6 +491,11 @@ class PromotionService:
                 raise NotFoundError(
                     message=f"Active promotion '{pcode}' not found.",
                     code="PROMOTION_NOT_FOUND",
+                )
+            if campaign_id is not None and promo_row.campaign_id != campaign_id:
+                raise ValidationAppError(
+                    message=f"Promotion '{pcode}' does not belong to the selected campaign.",
+                    code="PROMOTION_CAMPAIGN_MISMATCH",
                 )
             self._validate_promotion_window_and_channel(
                 promo_row, channel_type=channel_type, now=now
@@ -495,9 +518,7 @@ class PromotionService:
             )
         if promo.applicable_channel not in {"all", channel_type}:
             raise ValidationAppError(
-                message=(
-                    f"Promotion '{promo.code}' is not valid for channel '{channel_type}'."
-                ),
+                message=(f"Promotion '{promo.code}' is not valid for channel '{channel_type}'."),
                 code="PROMOTION_CHANNEL_MISMATCH",
             )
         starts_at = _ensure_utc(promo.starts_at)
