@@ -7,30 +7,34 @@ import {
   fetchSharedInventory,
 } from "@/services/catalogService";
 
-export function useRetailerQuery() {
+export function useRetailerQuery(enabled = true) {
   return useQuery({
     queryKey: ["catalog", "retailer"],
     queryFn: fetchActiveRetailer,
+    enabled,
   });
 }
 
-export function useProductsQuery() {
+export function useProductsQuery(enabled = true) {
   return useQuery({
     queryKey: ["catalog", "products"],
     queryFn: fetchProducts,
+    enabled,
   });
 }
 
-export function useSharedInventoryQuery() {
+export function useSharedInventoryQuery(enabled = true) {
   return useQuery({
     queryKey: ["catalog", "inventory"],
     queryFn: fetchSharedInventory,
+    enabled,
   });
 }
 
-export function useCampaignsQuery() {
+export function useCampaignsQuery(enabled = true) {
   return useQuery({
-    queryKey: ["catalog", "campaigns"],
+    queryKey: ["campaigns"],
     queryFn: fetchCampaigns,
+    enabled,
   });
 }

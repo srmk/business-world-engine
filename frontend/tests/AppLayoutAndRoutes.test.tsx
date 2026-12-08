@@ -3,22 +3,75 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AuthProvider } from "@/app/AuthProvider";
 import { AppLayout } from "@/layouts/AppLayout";
 import { CampaignsPage } from "@/pages/CampaignsPage";
+import { BusinessEnvironmentPage } from "@/pages/BusinessEnvironmentPage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { FindingsPage } from "@/pages/FindingsPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
+import { ProductsInventoryPage } from "@/pages/ProductsInventoryPage";
 import { ReportsPage } from "@/pages/ReportsPage";
 import { ShoppersPage } from "@/pages/ShoppersPage";
 import { SimulationsPage } from "@/pages/SimulationsPage";
+import { SettingsPage } from "@/pages/SettingsPage";
+import { RequireAuth } from "@/routes/RequireAuth";
+import { clearAccessToken, storeAccessToken } from "@/services/authStorage";
 
 afterEach(() => {
+  clearAccessToken();
   vi.restoreAllMocks();
 });
 
 function renderRoute(path: string) {
-  vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    new Response(
+  storeAccessToken("test-token", true);
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    if (url.includes("/auth/me")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            id: "user-1",
+            email: "operator@example.com",
+            full_name: "Test Operator",
+            company_name: "Test Retail",
+            role: "owner",
+            retailer_id: null,
+            onboarding_completed: true,
+            is_demo: false,
+          },
+          meta: { correlation_id: "auth-c1", timestamp: "2026-12-08T00:00:00Z" },
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.endsWith("/onboarding")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            status: "completed",
+            configuration: {
+              business_name: "Test Retail",
+              industry: "Fashion Retail",
+              country: "IN",
+              currency: "INR",
+              business_description: "Test profile",
+              physical_store_count: 1,
+              ecommerce_website_url: "https://example.com",
+              selected_channels: ["ecommerce", "physical_retail"],
+              inventory_model: "shared",
+            },
+            integration_systems: [],
+            retailer_id: "retailer-1",
+            retailer_name: "Test Retail",
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(
       JSON.stringify({
         success: true,
         data: {
@@ -46,8 +99,8 @@ function renderRoute(path: string) {
         meta: { correlation_id: "c1", timestamp: "2026-12-08T00:00:00Z" },
       }),
       { status: 200 }
-    )
-  );
+    );
+  });
 
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -56,14 +109,21 @@ function renderRoute(path: string) {
     [
       {
         path: "/",
-        element: <AppLayout />,
+        element: (
+          <RequireAuth>
+            <AppLayout />
+          </RequireAuth>
+        ),
         children: [
           { index: true, element: <DashboardPage /> },
+          { path: "environment", element: <BusinessEnvironmentPage /> },
+          { path: "products", element: <ProductsInventoryPage /> },
           { path: "campaigns", element: <CampaignsPage /> },
           { path: "simulations", element: <SimulationsPage /> },
           { path: "shoppers", element: <ShoppersPage /> },
           { path: "findings", element: <FindingsPage /> },
           { path: "reports", element: <ReportsPage /> },
+          { path: "settings", element: <SettingsPage /> },
           { path: "*", element: <NotFoundPage /> },
         ],
       },
@@ -73,15 +133,17 @@ function renderRoute(path: string) {
 
   return render(
     <QueryClientProvider client={client}>
-      <RouterProvider router={router} />
+      <AuthProvider>
+        <RouterProvider router={router} />
+      </AuthProvider>
     </QueryClientProvider>
   );
 }
 
 describe("AppLayout and modular workspace routes", () => {
-  it("toggles mobile navigation drawer accessibly", () => {
+  it("toggles mobile navigation drawer accessibly", async () => {
     renderRoute("/");
-    const toggle = screen.getByRole("button", { name: "Open navigation menu" });
+    const toggle = await screen.findByRole("button", { name: "Open navigation menu" });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
@@ -89,13 +151,17 @@ describe("AppLayout and modular workspace routes", () => {
   });
 
   it.each([
-    ["/simulations", "AsyncIO Simulation Console"],
-    ["/shoppers", "Gemini Autonomous Shoppers"],
-    ["/findings", "Deterministic Safety & Financial Risk"],
+    ["/simulations", "Simulations"],
+    ["/shoppers", "AI Shopper Configuration"],
+    ["/findings", "Findings"],
     ["/reports", "Launch Verdict & Evidence Reports"],
+    ["/environment", "Business Environment"],
+    ["/products", "Products & Inventory"],
+    ["/settings", "Settings"],
     ["/unknown", "Page Not Found"],
-  ])("renders %s cleanly", (path, heading) => {
+  ])("renders %s cleanly", async (path, heading) => {
     renderRoute(path);
-    expect(screen.getByText(heading)).toBeInTheDocument();
+    const headings = await screen.findAllByRole("heading", { name: heading });
+    expect(headings.length).toBeGreaterThan(0);
   });
 });

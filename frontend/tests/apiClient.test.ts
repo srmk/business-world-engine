@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, apiRequest, apiRequestWithMeta } from "@/services/apiClient";
+import { clearAccessToken, storeAccessToken } from "@/services/authStorage";
 
 afterEach(() => {
+  clearAccessToken();
   vi.restoreAllMocks();
 });
 
@@ -46,5 +48,19 @@ describe("apiClient", () => {
       code: "GEMINI_NOT_CONFIGURED",
       correlationId: "corr-err-1",
     } satisfies Partial<ApiError>);
+  });
+
+  it("sends the stored bearer token with authenticated API requests", async () => {
+    storeAccessToken("session-token", false);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ success: true, data: { ok: true } }), { status: 200 })
+    );
+
+    await apiRequest("/retailer");
+
+    expect(fetchMock.mock.calls[0][1]?.headers).toBeInstanceOf(Headers);
+    expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get("Authorization")).toBe(
+      "Bearer session-token"
+    );
   });
 });

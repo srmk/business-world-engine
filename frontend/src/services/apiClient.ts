@@ -1,4 +1,5 @@
 import type { ApiErrorDetail, ApiErrorEnvelope, ApiResponse } from "@/types/api";
+import { getAccessToken } from "@/services/authStorage";
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "/api/v1").replace(/\/$/, "");
 
@@ -91,17 +92,19 @@ export async function apiRequestWithMeta<T>(
 ): Promise<{ data: T; httpStatus: number; correlationId: string | null }> {
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    ...(init?.body && !isFormData ? { "Content-Type": "application/json" } : {}),
-  };
+  const headers = new Headers(init?.headers);
+  headers.set("Accept", "application/json");
+  if (init?.body && !isFormData && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const token = getAccessToken();
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
 
   const response = await fetch(`${API_BASE_URL}${normalizedPath}`, {
     ...init,
-    headers: {
-      ...headers,
-      ...(init?.headers as Record<string, string> | undefined),
-    },
+    headers,
   });
 
   const headerCorrelationId = response.headers.get("X-Correlation-ID");
