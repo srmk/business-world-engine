@@ -11,7 +11,12 @@ def _demo_headers(client: TestClient) -> dict[str, str]:
 
 
 def test_review_launch_requires_valid_saved_inputs(client: TestClient) -> None:
+    unauthenticated_list = client.get("/api/v1/simulations")
+    assert unauthenticated_list.status_code == 401
+
     headers = _demo_headers(client)
+    before_invalid_launch = client.get("/api/v1/simulations", headers=headers)
+    assert before_invalid_launch.status_code == 200
     campaigns_response = client.get("/api/v1/campaigns", headers=headers)
     assert campaigns_response.status_code == 200
     campaign = campaigns_response.json()["data"][0]
@@ -23,7 +28,6 @@ def test_review_launch_requires_valid_saved_inputs(client: TestClient) -> None:
     )
     assert unauthenticated.status_code == 401
 
-    before_invalid_launch = client.get("/api/v1/simulations")
     invalid_launch = client.post(
         "/api/v1/simulations/review/launch",
         headers=headers,
@@ -37,7 +41,10 @@ def test_review_launch_requires_valid_saved_inputs(client: TestClient) -> None:
     )
     assert invalid_launch.status_code == 422
     assert invalid_launch.json()["error"]["code"] == "SIMULATION_REVIEW_INVALID"
-    assert client.get("/api/v1/simulations").json()["data"] == before_invalid_launch.json()["data"]
+    assert (
+        client.get("/api/v1/simulations", headers=headers).json()["data"]
+        == before_invalid_launch.json()["data"]
+    )
 
     generated = client.post(
         "/api/v1/personas/generate",

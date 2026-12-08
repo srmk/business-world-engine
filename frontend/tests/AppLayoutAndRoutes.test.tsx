@@ -150,6 +150,25 @@ describe("AppLayout and modular workspace routes", () => {
     expect(screen.getByRole("navigation", { name: "Mobile Navigation" })).toBeInTheDocument();
   });
 
+  it("explains manual business setup and links to manual inventory entry", async () => {
+    renderRoute("/environment");
+    expect(await screen.findByText("Saved manual setup")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Channel selections are not live retailer-system connections/)
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Selected")).toHaveLength(2);
+    expect(
+      screen.getAllByRole("link", { name: "Products & Inventory" }).some(
+        (link) => link.getAttribute("href") === "/products"
+      )
+    ).toBe(true);
+    expect(
+      await screen.findByTitle(
+        "Business World Engine backend health; this is not a retailer-system connection."
+      )
+    ).toHaveTextContent("Backend connected");
+  });
+
   it.each([
     ["/simulations", "Simulations"],
     ["/shoppers", "AI Shopper Configuration"],

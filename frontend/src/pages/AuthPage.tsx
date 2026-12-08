@@ -13,6 +13,7 @@ import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "@/app/AuthProvider";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ApiError } from "@/services/apiClient";
 import { authService } from "@/services/authService";
 
 type AuthMode = "login" | "register" | "forgot";
@@ -25,6 +26,18 @@ function getMode(pathname: string): AuthMode {
 
 function destinationFor(user: { onboarding_completed: boolean }): string {
   return user.onboarding_completed ? "/" : "/onboarding";
+}
+
+function getErrorMessage(reason: unknown): string {
+  if (reason instanceof ApiError && reason.status === 422) {
+    const validationMessages = reason.details
+      .map((detail) => detail.message?.replace(/^Value error,\s*/, ""))
+      .filter((message): message is string => Boolean(message));
+    if (validationMessages.length > 0) {
+      return validationMessages.join(" ");
+    }
+  }
+  return reason instanceof Error ? reason.message : "The request could not be completed.";
 }
 
 function AuthBrand() {
@@ -124,8 +137,28 @@ export function AuthPage() {
         const session = await login(email.trim(), password, rememberMe);
         navigate(session.redirect_to === "/onboarding" ? "/onboarding" : "/", { replace: true });
       } else if (mode === "register") {
+        if (fullName.trim().length < 2) {
+          setError("Full name must contain at least 2 non-whitespace characters.");
+          return;
+        }
+        if (companyName.trim().length < 2) {
+          setError("Company name must contain at least 2 non-whitespace characters.");
+          return;
+        }
         if (password !== confirmPassword) {
           setError("Passwords do not match.");
+          return;
+        }
+        if (
+          password.length < 10 ||
+          !/[A-Z]/.test(password) ||
+          !/[a-z]/.test(password) ||
+          !/\d/.test(password) ||
+          !/[^A-Za-z0-9]/.test(password)
+        ) {
+          setError(
+            "Password must be at least 10 characters and include an uppercase letter, a lowercase letter, a number, and a symbol."
+          );
           return;
         }
         if (!acceptedTerms) {
@@ -145,7 +178,7 @@ export function AuthPage() {
         setResetMessage(result.message);
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "The request could not be completed.");
+      setError(getErrorMessage(reason));
     } finally {
       setSubmitting(false);
     }

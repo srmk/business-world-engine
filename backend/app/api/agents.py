@@ -5,7 +5,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.ai.agents.persona_generator import ShopperPersonaGeneratorAgent
 from backend.app.api.dependencies import get_authenticated_account
+from backend.app.core.config import Settings, get_settings
 from backend.app.core.exceptions import ConflictError, NotFoundError
 from backend.app.database.session import get_db_session
 from backend.app.domains.agents.schemas import ShopperPopulationConfiguration
@@ -25,9 +27,13 @@ agents_router = APIRouter(tags=["shopper-agents"])
 
 def get_shopper_cohort_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> ShopperCohortService:
     """Inject ShopperCohortService backed by SQLite."""
-    return ShopperCohortService(db)
+    return ShopperCohortService(
+        db,
+        generator=ShopperPersonaGeneratorAgent(settings=settings),
+    )
 
 
 async def get_shopper_retailer(

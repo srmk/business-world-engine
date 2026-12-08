@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 
 import { useAuth } from "@/app/AuthProvider";
 import { EmptyState, ErrorState, LoadingState } from "@/components/StatusView";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -98,6 +99,19 @@ export function BusinessEnvironmentPage() {
         </Badge>
       </div>
 
+      <Alert>
+        <AlertTitle>Saved manual setup</AlertTitle>
+        <AlertDescription>
+          This page summarizes the business profile and channels entered during onboarding.
+          Channel selections are not live retailer-system connections. Add products and stock
+          manually from{" "}
+          <Link className="font-medium underline underline-offset-4" to="/products">
+            Products &amp; Inventory
+          </Link>
+          . Stock entry currently uses one shared pool for online and physical channels.
+        </AlertDescription>
+      </Alert>
+
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -147,7 +161,11 @@ export function BusinessEnvironmentPage() {
         <Card>
           <CardHeader>
             <CardTitle>Sales channels</CardTitle>
-            <CardDescription>Channels recorded for this business environment.</CardDescription>
+            <CardDescription>
+              {isDemo
+                ? "Demo channels available in the simulated environment."
+                : "Channels selected during onboarding; these are not external connections."}
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
             {channels.length ? (
@@ -165,7 +183,7 @@ export function BusinessEnvironmentPage() {
                     </div>
                   </div>
                   <Badge variant={isDemo ? "success" : "outline"}>
-                    {isDemo ? "Demo connected" : "Configured"}
+                    {isDemo ? "Demo connected" : "Selected"}
                   </Badge>
                 </div>
               ))
@@ -190,7 +208,9 @@ export function BusinessEnvironmentPage() {
           <CardHeader>
             <CardTitle>Business systems</CardTitle>
             <CardDescription>
-              Demo-connected systems are simulations only; no external platform is connected.
+              {isDemo
+                ? "Demo system states are simulated; no external platform is connected."
+                : "No external platform is connected. These are setup states, not live connection checks."}
             </CardDescription>
           </CardHeader>
           <CardContent>

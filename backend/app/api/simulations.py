@@ -8,6 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import StreamingResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.dependencies import get_authenticated_account
@@ -24,6 +25,7 @@ from backend.app.domains.retailers.lookup import DEFAULT_RETAILER_CODE
 from backend.app.domains.retailers.models import Retailer
 from backend.app.domains.risk.remediation_service import RemediationService
 from backend.app.domains.risk.schemas import FixDecisionRequest, FixHistoryResponse
+from backend.app.domains.simulation.models import Simulation
 from backend.app.domains.simulation.review_service import SimulationReviewService
 from backend.app.domains.simulation.runtime import (
     SimulationOrchestrator,
@@ -50,9 +52,50 @@ from backend.app.domains.simulation.schemas import (
 from backend.app.events.bus import AsyncEventBus
 from backend.app.schemas.response import ApiResponse, ok_response
 
-simulations_router = APIRouter(prefix="/simulations", tags=["simulations"])
-
 _TERMINAL_STREAM_EVENTS = {"simulation.completed", "simulation.failed", "simulation.cancelled"}
+
+
+async def get_authenticated_retailer(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
+) -> Retailer:
+    if account.retailer_id is None:
+        raise ConflictError(message="Complete retailer onboarding before using simulations.")
+    retailer = await db.get(Retailer, account.retailer_id)
+    if retailer is None:
+        raise NotFoundError(message="Retailer not found.", code="RETAILER_NOT_FOUND")
+    return retailer
+
+
+async def require_simulation_tenant_access(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+    account: Annotated[UserAccount, Depends(get_authenticated_account)],
+) -> None:
+    retailer = await get_authenticated_retailer(db, account)
+    raw_simulation_id = request.path_params.get("simulation_id")
+    if raw_simulation_id is None:
+        return
+
+    simulation_id = uuid.UUID(str(raw_simulation_id))
+    owned_simulation_id = await db.scalar(
+        select(Simulation.id).where(
+            Simulation.id == simulation_id,
+            Simulation.retailer_id == retailer.id,
+        )
+    )
+    if owned_simulation_id is None:
+        raise NotFoundError(
+            message="Simulation not found.",
+            code="SIMULATION_NOT_FOUND",
+        )
+
+
+simulations_router = APIRouter(
+    prefix="/simulations",
+    tags=["simulations"],
+    dependencies=[Depends(require_simulation_tenant_access)],
+)
 
 
 async def get_simulation_review_retailer(
@@ -64,11 +107,7 @@ async def get_simulation_review_retailer(
             message="Simulation review and launch are currently limited to the UrbanStyle demo.",
             code="SIMULATION_DEMO_ONLY",
         )
-    if account.retailer_id is None:
-        raise ConflictError(message="The demo account has no configured retailer.")
-    retailer = await db.get(Retailer, account.retailer_id)
-    if retailer is None:
-        raise NotFoundError(message="The demo retailer was not found.", code="RETAILER_NOT_FOUND")
+    retailer = await get_authenticated_retailer(db, account)
     if retailer.code != DEFAULT_RETAILER_CODE:
         raise ForbiddenError(
             message="Simulation review and launch are currently limited to the UrbanStyle demo.",
@@ -250,8 +289,9 @@ async def create_simulation(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     orchestrator: Annotated[SimulationOrchestrator, Depends(get_simulation_orchestrator)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
 ) -> ApiResponse[SimulationSummaryResponse]:
-    data = await orchestrator.create_simulation(db, payload)
+    data = await orchestrator.create_simulation(db, payload, retailer_code=retailer.code)
     return ok_response(request, data)
 
 
@@ -266,11 +306,16 @@ async def create_and_start_simulation(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     orchestrator: Annotated[SimulationOrchestrator, Depends(get_simulation_orchestrator)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
 ) -> ApiResponse[SimulationSummaryResponse]:
     create_req = CreateSimulationRequest.model_validate(
         payload.model_dump(exclude={"execute_in_background"})
     )
-    created = await orchestrator.create_simulation(db, create_req)
+    created = await orchestrator.create_simulation(
+        db,
+        create_req,
+        retailer_code=retailer.code,
+    )
     correlation_id = getattr(request.state, "correlation_id", None)
     started = await orchestrator.start_simulation(
         created.id,
@@ -289,6 +334,7 @@ async def run_simulation(
     simulation_id: uuid.UUID,
     request: Request,
     orchestrator: Annotated[SimulationOrchestrator, Depends(get_simulation_orchestrator)],
+    retailer: Annotated[Retailer, Depends(get_simulation_review_retailer)],
     payload: RunSimulationRequest | None = None,
 ) -> ApiResponse[SimulationSummaryResponse]:
     req = payload or RunSimulationRequest()
@@ -325,8 +371,9 @@ async def list_simulations(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     orchestrator: Annotated[SimulationOrchestrator, Depends(get_simulation_orchestrator)],
+    retailer: Annotated[Retailer, Depends(get_authenticated_retailer)],
 ) -> ApiResponse[list[SimulationSummaryResponse]]:
-    data = await orchestrator.list_simulations(db)
+    data = await orchestrator.list_simulations(db, retailer_code=retailer.code)
     return ok_response(request, data)
 
 

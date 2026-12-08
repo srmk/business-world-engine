@@ -190,4 +190,75 @@ describe("authentication experience", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Passwords do not match.");
     await waitFor(() => expect(fetchMock).not.toHaveBeenCalled());
   });
+
+  it("rejects registration passwords that fail the backend policy before making a request", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    renderAuth("/register");
+    fireEvent.change(await screen.findByLabelText("Full name"), {
+      target: { value: "Test Operator" },
+    });
+    fireEvent.change(screen.getByLabelText("Company name"), {
+      target: { value: "Test Retail" },
+    });
+    fireEvent.change(screen.getByLabelText("Business email"), {
+      target: { value: "operator@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "password1234" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm password"), {
+      target: { value: "password1234" },
+    });
+    fireEvent.click(screen.getByLabelText("I agree to the Terms and Conditions."));
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Password must be at least 10 characters and include an uppercase letter, a lowercase letter, a number, and a symbol."
+    );
+    await waitFor(() => expect(fetchMock).not.toHaveBeenCalled());
+  });
+
+  it("shows field validation details returned by the registration API", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          success: false,
+          error: {
+            code: "VALIDATION_ERROR",
+            message: "Request validation failed.",
+            details: [
+              {
+                loc: ["body", "company_name"],
+                message: "Value error, Company name is not allowed.",
+                type: "value_error",
+              },
+            ],
+          },
+        }),
+        { status: 422, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    renderAuth("/register");
+    fireEvent.change(await screen.findByLabelText("Full name"), {
+      target: { value: "Test Operator" },
+    });
+    fireEvent.change(screen.getByLabelText("Company name"), {
+      target: { value: "Test Retail" },
+    });
+    fireEvent.change(screen.getByLabelText("Business email"), {
+      target: { value: "operator@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "StrongPassword1!" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm password"), {
+      target: { value: "StrongPassword1!" },
+    });
+    fireEvent.click(screen.getByLabelText("I agree to the Terms and Conditions."));
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Company name is not allowed."
+    );
+  });
 });

@@ -233,12 +233,13 @@ export function AppLayout() {
             <Badge
               variant={healthQuery.data?.status === "ok" ? "success" : "warning"}
               className="hidden lg:inline-flex"
+              title="Business World Engine backend health; this is not a retailer-system connection."
             >
               {healthQuery.isLoading
-                ? "API connecting"
+                ? "Backend connecting"
                 : healthQuery.data?.status === "ok"
-                  ? "API connected"
-                  : "API unavailable"}
+                  ? "Backend connected"
+                  : "Backend unavailable"}
             </Badge>
             <Button
               type="button"
