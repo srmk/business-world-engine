@@ -1,4 +1,4 @@
-"""Configurable sliding-window rate-limiting ASGI middleware."""
+"""In-memory sliding-window rate-limiting ASGI middleware."""
 
 import json
 import threading
@@ -6,7 +6,6 @@ import time
 from collections import deque
 
 import structlog
-from redis.exceptions import RedisError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from backend.app.core.config import Settings
@@ -24,16 +23,16 @@ class RateLimitMiddleware:
         self._buckets: dict[str, deque[float]] = {}
 
     def _client_key(self, scope: Scope) -> str:
-        headers = {k.lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        forwarded = headers.get("x-forwarded-for")
-        if forwarded:
-            first_ip = str(forwarded).split(",")[0].strip()
-            if first_ip:
-                return first_ip
         client = scope.get("client")
-        if isinstance(client, tuple) and client:
-            return str(client[0])
-        return "unknown"
+        peer_ip = str(client[0]) if isinstance(client, tuple) and client else "unknown"
+        if peer_ip in self.settings.trusted_proxies:
+            headers = {k.lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+            forwarded = headers.get("x-forwarded-for")
+            if forwarded:
+                first_ip = str(forwarded).split(",")[0].strip()
+                if first_ip:
+                    return first_ip
+        return peer_ip
 
     def _classify(self, method: str, path: str) -> tuple[str, int, int] | None:
         prefix = self.settings.api_v1_prefix.rstrip("/")
@@ -64,26 +63,6 @@ class RateLimitMiddleware:
             dq.append(now)
             return True, 0
 
-    def _check_redis(
-        self, scope: Scope, bucket_key: str, limit: int, window: int
-    ) -> tuple[bool, int]:
-        app_obj = scope.get("app")
-        redis_mgr = getattr(getattr(app_obj, "state", None), "redis_manager", None)
-        if redis_mgr is None:
-            return self._check_memory(bucket_key, limit, window)
-        try:
-            key = f"bwe:ratelimit:{bucket_key}:{int(time.time() // window)}"
-            count = int(redis_mgr.client.incr(key))
-            if count == 1:
-                redis_mgr.client.expire(key, window)
-            if count > limit:
-                ttl = int(redis_mgr.client.ttl(key))
-                return False, max(1, ttl if ttl > 0 else window)
-            return True, 0
-        except RedisError as exc:
-            logger.warning("rate_limit.redis_fallback", error_type=type(exc).__name__)
-            return self._check_memory(bucket_key, limit, window)
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not self.settings.rate_limit_enabled:
             await self.app(scope, receive, send)
@@ -99,10 +78,7 @@ class RateLimitMiddleware:
         group, limit, window = rule
         client_id = self._client_key(scope)
         bucket_key = f"{group}:{client_id}"
-        if self.settings.rate_limit_backend == "redis":
-            allowed, retry_after = self._check_redis(scope, bucket_key, limit, window)
-        else:
-            allowed, retry_after = self._check_memory(bucket_key, limit, window)
+        allowed, retry_after = self._check_memory(bucket_key, limit, window)
 
         if allowed:
             await self.app(scope, receive, send)
@@ -118,12 +94,13 @@ class RateLimitMiddleware:
         )
         body = json.dumps(
             {
+                "success": False,
                 "error": {
                     "code": "RATE_LIMITED",
                     "message": "Too many requests. Please retry after a short delay.",
                     "details": [],
                     "correlation_id": str(correlation_id) if correlation_id else None,
-                }
+                },
             }
         ).encode("utf-8")
         headers: list[tuple[bytes, bytes]] = [

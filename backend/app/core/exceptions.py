@@ -82,3 +82,18 @@ class ConflictError(AppError):
         code: str = "CONFLICT",
     ) -> None:
         super().__init__(code=code, message=message, status_code=409)
+
+
+class AIServiceError(AppError):
+    """Raised when Gemini AI invocation, schema validation, or policy checks fail."""
+
+    def __init__(
+        self,
+        message: str = "AI service failed to produce valid structured output",
+        code: str = "AI_SERVICE_ERROR",
+        status_code: int = 502,
+        details: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(
+            code=code, message=message, status_code=status_code, details=details
+        )

@@ -1,4 +1,4 @@
-"""Structured JSON logging with correlation context and secret redaction."""
+"""Structured logging with correlation context and secret redaction."""
 
 import logging
 import re
@@ -14,6 +14,7 @@ SENSITIVE_KEY_MARKERS = (
     "token",
     "api_key",
     "apikey",
+    "gemini_api_key",
     "authorization",
     "cookie",
     "credential",
@@ -24,6 +25,7 @@ SENSITIVE_KEY_MARKERS = (
 
 URL_CREDENTIAL_PATTERN = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/]+:)([^@\s]+)(@)")
 BEARER_PATTERN = re.compile(r"(?i)(bearer\s+)([A-Za-z0-9\-._~+/]+=*)")
+GEMINI_KEY_PATTERN = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
 REDACTED = "[REDACTED]"
 
 
@@ -33,7 +35,7 @@ def _is_sensitive_key(key: str) -> bool:
 
 
 def sanitize_value(value: Any) -> Any:
-    """Recursively redact sensitive keys and credential substrings."""
+    """Recursively redact sensitive keys, bearer tokens, and Gemini/URL credentials."""
     if isinstance(value, dict):
         return {
             str(k): (REDACTED if _is_sensitive_key(str(k)) else sanitize_value(v))
@@ -44,6 +46,7 @@ def sanitize_value(value: Any) -> Any:
     if isinstance(value, str):
         masked = URL_CREDENTIAL_PATTERN.sub(rf"\1{REDACTED}\3", value)
         masked = BEARER_PATTERN.sub(rf"\1{REDACTED}", masked)
+        masked = GEMINI_KEY_PATTERN.sub(REDACTED, masked)
         return masked
     return value
 
@@ -60,7 +63,7 @@ def redact_sensitive_processor(
     return event_dict
 
 
-def configure_logging(log_level: str = "INFO", log_json: bool = True) -> None:
+def configure_logging(log_level: str = "INFO", log_json: bool = False) -> None:
     """Configure structlog and standard library logging."""
     level = getattr(logging, log_level.upper(), logging.INFO)
 

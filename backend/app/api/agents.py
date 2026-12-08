@@ -1,0 +1,67 @@
+"""FastAPI endpoints for Gemini shopper persona generation and synthetic shoppers."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.database.session import get_db_session
+from backend.app.domains.agents.service import (
+    GeneratePersonaCohortRequest,
+    PersonaCohortGenerationResponse,
+    PersonaSummaryResponse,
+    ShopperCohortService,
+    ShopperSummaryResponse,
+)
+from backend.app.schemas.response import ApiResponse, ok_response
+
+agents_router = APIRouter(tags=["shopper-agents"])
+
+
+def get_shopper_cohort_service(
+    db: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ShopperCohortService:
+    """Inject ShopperCohortService backed by SQLite."""
+    return ShopperCohortService(db)
+
+
+@agents_router.post(
+    "/personas/generate",
+    response_model=ApiResponse[PersonaCohortGenerationResponse],
+    status_code=status.HTTP_201_CREATED,
+    summary="Generate 4 personas and 20 shoppers via Gemini and persist in SQLite",
+)
+async def generate_persona_cohort(
+    payload: GeneratePersonaCohortRequest,
+    request: Request,
+    service: Annotated[ShopperCohortService, Depends(get_shopper_cohort_service)],
+) -> ApiResponse[PersonaCohortGenerationResponse]:
+    data = await service.generate_and_persist_cohort(payload)
+    return ok_response(request, data)
+
+
+@agents_router.get(
+    "/personas",
+    response_model=ApiResponse[list[PersonaSummaryResponse]],
+    summary="List persisted shopper personas",
+)
+async def list_personas(
+    request: Request,
+    service: Annotated[ShopperCohortService, Depends(get_shopper_cohort_service)],
+) -> ApiResponse[list[PersonaSummaryResponse]]:
+    data = await service.list_personas()
+    return ok_response(request, data)
+
+
+@agents_router.get(
+    "/shoppers",
+    response_model=ApiResponse[list[ShopperSummaryResponse]],
+    summary="List persisted synthetic shoppers",
+)
+async def list_shoppers(
+    request: Request,
+    service: Annotated[ShopperCohortService, Depends(get_shopper_cohort_service)],
+    persona_id: str | None = None,
+) -> ApiResponse[list[ShopperSummaryResponse]]:
+    data = await service.list_shoppers(persona_id=persona_id)
+    return ok_response(request, data)

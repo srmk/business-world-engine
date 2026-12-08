@@ -6,23 +6,9 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from backend.app.core.config import get_settings
-from backend.app.infrastructure.db.base import Base
-from backend.app.modules.businesses import models as businesses_models  # noqa: F401
-from backend.app.modules.campaigns import models as campaigns_models  # noqa: F401
-from backend.app.modules.canonical_data import models as canonical_models  # noqa: F401
-from backend.app.modules.channels import models as channels_models  # noqa: F401
-from backend.app.modules.configurations import models as configurations_models  # noqa: F401
-from backend.app.modules.identity import models as identity_models  # noqa: F401
-from backend.app.modules.integrations import models as integrations_models  # noqa: F401
-from backend.app.modules.locations import models as locations_models  # noqa: F401
-from backend.app.modules.personas import models as personas_models  # noqa: F401
-from backend.app.modules.readiness import models as readiness_models  # noqa: F401
-from backend.app.modules.reports import models as reports_models  # noqa: F401
-from backend.app.modules.scenarios import models as scenarios_models  # noqa: F401
-from backend.app.modules.simulations import models as simulations_models  # noqa: F401
-from backend.app.modules.tenants import models as tenants_models  # noqa: F401
-from simulation.digital_twin import models as digital_twin_models  # noqa: F401
-from simulation.invariants import models as invariants_models  # noqa: F401
+from backend.app.database.base import Base
+from backend.app.database.session import _ensure_sqlite_parent_dir
+from backend.app.models import *  # noqa: F401, F403
 
 config = context.config
 
@@ -34,9 +20,9 @@ target_metadata = Base.metadata
 
 def _resolve_database_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
-    if configured:
-        return configured
-    return get_settings().database_url
+    url = configured if configured else get_settings().sync_database_url
+    _ensure_sqlite_parent_dir(url)
+    return url
 
 
 def run_migrations_offline() -> None:

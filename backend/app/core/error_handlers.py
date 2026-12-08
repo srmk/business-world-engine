@@ -6,32 +6,12 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.app.core.exceptions import AppError
+from backend.app.schemas.response import ErrorBody, ErrorEnvelope, get_request_correlation_id
 
 logger = structlog.get_logger(__name__)
-
-
-class ErrorBody(BaseModel):
-    """Standardized error payload returned on all failed requests."""
-
-    code: str
-    message: str
-    details: list[dict[str, Any]] = Field(default_factory=list)
-    correlation_id: str | None = None
-
-
-class ErrorEnvelope(BaseModel):
-    """Top-level JSON wrapper for API errors."""
-
-    error: ErrorBody
-
-
-def _get_correlation_id(request: Request) -> str | None:
-    value = getattr(request.state, "correlation_id", None)
-    return str(value) if value is not None else None
 
 
 def _build_error_response(
@@ -58,7 +38,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
-        correlation_id = _get_correlation_id(request)
+        correlation_id = get_request_correlation_id(request)
         logger.warning(
             "api.app_error",
             error_code=exc.code,
@@ -77,7 +57,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        correlation_id = _get_correlation_id(request)
+        correlation_id = get_request_correlation_id(request)
         formatted_details = [
             {
                 "loc": [str(part) for part in err.get("loc", ())],
@@ -103,7 +83,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_http_exception(
         request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
-        correlation_id = _get_correlation_id(request)
+        correlation_id = get_request_correlation_id(request)
         code_map = {
             400: "BAD_REQUEST",
             401: "UNAUTHORIZED",
@@ -123,7 +103,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        correlation_id = _get_correlation_id(request)
+        correlation_id = get_request_correlation_id(request)
         logger.exception(
             "api.unhandled_exception",
             path=request.url.path,
